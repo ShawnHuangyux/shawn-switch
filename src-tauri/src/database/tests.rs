@@ -9,7 +9,113 @@ use indexmap::IndexMap;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::HashMap;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
+
+fn insert_test_provider(db: &Database, id: &str, app_type: &str) {
+    let conn = db.conn.lock().expect("lock database");
+    conn.execute(
+        "INSERT INTO providers (id, app_type, name, settings_config, meta)
+         VALUES (?1, ?2, ?1, '{}', '{}')",
+        params![id, app_type],
+    )
+    .expect("insert test provider");
+}
+
+#[tokio::test]
+async fn model_route_health_dao_tracks_resets_and_cleans_ephemeral_state() {
+    let db = Database::memory().expect("memory database");
+    insert_test_provider(&db, "provider-a", "claude");
+    insert_test_provider(&db, "provider-b", "codex");
+
+    let initial = db
+        .get_model_route_health("provider-a", "claude", "model-1")
+        .await
+        .expect("default health");
+    assert!(initial.is_healthy);
+    assert_eq!(initial.consecutive_failures, 0);
+
+    db.update_model_route_health_with_threshold(
+        "provider-a",
+        "claude",
+        "model-1",
+        false,
+        Some("model unavailable".to_string()),
+        2,
+    )
+    .await
+    .expect("first failure");
+    db.update_model_route_health_with_threshold(
+        "provider-a",
+        "claude",
+        "model-1",
+        false,
+        Some("model unavailable".to_string()),
+        2,
+    )
+    .await
+    .expect("second failure");
+    db.update_model_route_health_with_threshold("provider-b", "codex", "model-2", false, None, 2)
+        .await
+        .expect("other app failure");
+
+    let failed = db
+        .get_model_route_health("provider-a", "claude", "model-1")
+        .await
+        .expect("stored health");
+    assert!(!failed.is_healthy);
+    assert_eq!(failed.consecutive_failures, 2);
+    assert_eq!(failed.last_error.as_deref(), Some("model unavailable"));
+
+    db.reset_model_route_health("provider-a", "claude", "model-1")
+        .await
+        .expect("reset route");
+    assert!(
+        db.get_model_route_health("provider-a", "claude", "model-1")
+            .await
+            .expect("default after reset")
+            .is_healthy
+    );
+
+    db.update_model_route_health_with_threshold("provider-a", "claude", "model-3", false, None, 1)
+        .await
+        .expect("app cleanup row");
+    db.clear_model_route_health_for_app("claude")
+        .await
+        .expect("clear app");
+    db.clear_all_model_route_health().await.expect("clear all");
+    let conn = db.conn.lock().expect("lock database");
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM model_route_health", [], |row| {
+            row.get(0)
+        })
+        .expect("count model health");
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn deleting_provider_cascades_model_route_health() {
+    let db = Database::memory().expect("memory database");
+    insert_test_provider(&db, "provider-a", "claude");
+    let conn = db.conn.lock().expect("lock database");
+    conn.execute(
+        "INSERT INTO model_route_health
+         (provider_id, app_type, model_id, is_healthy, consecutive_failures, updated_at)
+         VALUES ('provider-a', 'claude', 'model-1', 0, 3, 'now')",
+        [],
+    )
+    .expect("insert model health");
+    conn.execute(
+        "DELETE FROM providers WHERE id = 'provider-a' AND app_type = 'claude'",
+        [],
+    )
+    .expect("delete provider");
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM model_route_health", [], |row| {
+            row.get(0)
+        })
+        .expect("count model health");
+    assert_eq!(count, 0);
+}
 
 const LEGACY_SCHEMA_SQL: &str = r#"
     CREATE TABLE providers (
@@ -181,6 +287,96 @@ fn existing_skill_repo_selection_is_not_supplemented() {
     assert!(db
         .get_bool_flag("default_skill_repos_initialized")
         .expect("get initialized flag"));
+}
+
+#[test]
+#[serial_test::serial]
+fn disk_init_backs_up_v17_before_migrating_to_v18() {
+    let home = TempDir::new().expect("temp home");
+    let config_dir = home.path().join(".cc-switch");
+    std::fs::create_dir_all(&config_dir).expect("create config dir");
+    let db_path = config_dir.join("cc-switch.db");
+    {
+        let conn = Connection::open(&db_path).expect("open v17 db");
+        Database::create_tables_on_conn(&conn).expect("create baseline schema");
+        conn.execute("DROP TABLE model_route_health", [])
+            .expect("simulate v17");
+        Database::set_user_version(&conn, 17).expect("set v17");
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('disk-sentinel', 'kept')",
+            [],
+        )
+        .expect("seed old data");
+    }
+
+    let previous = std::env::var_os("CC_SWITCH_TEST_HOME");
+    std::env::set_var("CC_SWITCH_TEST_HOME", home.path());
+    let db = Database::init().expect("migrate disk database");
+    match previous {
+        Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
+        None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+    }
+
+    let conn = db.conn.lock().expect("lock migrated db");
+    assert_eq!(Database::get_user_version(&conn).expect("version"), 18);
+    assert_eq!(
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'disk-sentinel'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("preserved data"),
+        "kept"
+    );
+    drop(conn);
+    let backups = std::fs::read_dir(config_dir.join("backups"))
+        .expect("backup directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
+        .collect::<Vec<_>>();
+    assert!(!backups.is_empty(), "pre-migration backup must exist");
+    let has_v17_snapshot = backups.iter().any(|entry| {
+        let Ok(backup) = Connection::open(entry.path()) else {
+            return false;
+        };
+        Database::get_user_version(&backup).ok() == Some(17)
+            && Database::table_exists(&backup, "model_route_health").ok() == Some(false)
+    });
+    assert!(
+        has_v17_snapshot,
+        "at least one backup must be the untouched v17 pre-migration snapshot"
+    );
+}
+
+#[test]
+fn schema_migration_v17_to_v18_preserves_existing_rows_and_adds_model_health() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    Database::create_tables_on_conn(&conn).expect("create current tables");
+    conn.execute("DROP TABLE model_route_health", [])
+        .expect("simulate v17 without model health");
+    Database::set_user_version(&conn, 17).expect("set v17");
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('migration-sentinel', 'kept')",
+        [],
+    )
+    .expect("seed old data");
+
+    Database::apply_schema_migrations_on_conn(&conn).expect("migrate v17 to v18");
+
+    assert_eq!(
+        Database::get_user_version(&conn).expect("read migrated version"),
+        18
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'migration-sentinel'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("read preserved row"),
+        "kept"
+    );
+    assert!(Database::table_exists(&conn, "model_route_health").expect("table exists"));
 }
 
 #[test]

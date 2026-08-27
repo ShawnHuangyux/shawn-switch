@@ -331,6 +331,42 @@ pub async fn get_provider_health(
         .map_err(|e| e.to_string())
 }
 
+/// 获取单个模型路由的健康状态。
+#[tauri::command]
+pub async fn get_model_route_health(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+    app_type: String,
+    model_id: String,
+) -> Result<ModelRouteHealth, String> {
+    require_proxy_app(&app_type)?;
+    state
+        .db
+        .get_model_route_health(&provider_id, &app_type, &model_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 清除单个模型路由的持久健康状态。
+#[tauri::command]
+pub async fn reset_model_route_health(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+    app_type: String,
+    model_id: String,
+) -> Result<(), String> {
+    require_proxy_app(&app_type)?;
+    state
+        .proxy_service
+        .reset_model_circuit_breaker(&provider_id, &app_type, &model_id)
+        .await;
+    state
+        .db
+        .reset_model_route_health(&provider_id, &app_type, &model_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// 重置熔断器
 ///
 /// 重置后会检查是否应该切回队列中优先级更高的供应商：

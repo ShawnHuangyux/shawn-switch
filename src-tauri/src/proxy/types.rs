@@ -131,6 +131,21 @@ pub struct ProviderHealth {
     pub updated_at: String,
 }
 
+/// Provider 内单个模型路由的健康状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRouteHealth {
+    pub provider_id: String,
+    pub app_type: String,
+    pub model_id: String,
+    pub is_healthy: bool,
+    pub consecutive_failures: u32,
+    pub last_success_at: Option<String>,
+    pub last_failure_at: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
 /// Live 配置备份记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveBackup {

@@ -87,6 +87,7 @@ const SYNC_SKIP_TABLES: &[&str] = &[
     "proxy_request_logs",
     "stream_check_logs",
     "provider_health",
+    "model_route_health",
     "proxy_live_backup",
     "usage_daily_rollups",
     "session_log_sync",
@@ -2244,6 +2245,9 @@ mod tests {
                  INSERT INTO provider_health (
                      provider_id, app_type, is_healthy, consecutive_failures, updated_at
                  ) VALUES ('local-provider', 'claude', 1, 0, '2026-03-01');
+                 INSERT INTO model_route_health (
+                     provider_id, app_type, model_id, is_healthy, consecutive_failures, updated_at
+                 ) VALUES ('local-provider', 'claude', 'local-model', 0, 3, '2026-03-01');
                  INSERT INTO session_log_sync (
                      file_path, last_modified, last_line_offset, last_synced_at
                  ) VALUES ('/local/sessions/one.jsonl', 10, 123, 456);",
@@ -2258,6 +2262,14 @@ mod tests {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(providers, vec!["remote-provider"]);
+        let model_health_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM model_route_health", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(
+            model_health_count, 0,
+            "模型健康是可重建的本地运行状态；同步替换 Provider 时不得恢复悬空旧行"
+        );
 
         let preserved_counts: (i64, i64, i64, i64, i64) = conn.query_row(
             "SELECT

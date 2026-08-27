@@ -515,6 +515,7 @@ mod tests {
         for table in [
             "proxy_request_logs",
             "provider_health",
+            "model_route_health",
             "session_log_sync",
             "model_pricing",
         ] {

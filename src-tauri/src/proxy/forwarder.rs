@@ -10,7 +10,9 @@ use super::{
     failover_switch::FailoverSwitchManager,
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
-    model_fallback::{AttemptKind, FailureScope, RouteAttemptLimits, RouteAttemptPlanner},
+    model_fallback::{
+        AttemptKind, FailureScope, ModelBreakerRegistry, RouteAttemptLimits, RouteAttemptPlanner,
+    },
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore, get_adapter,
@@ -188,6 +190,8 @@ impl Drop for ActiveConnectionGuard {
 pub struct RequestForwarder {
     /// 共享的 ProviderRouter（持有熔断器状态）
     router: Arc<ProviderRouter>,
+    /// 独立的模型级熔断器，不复用 ProviderRouter 状态。
+    model_breakers: ModelBreakerRegistry,
     status: Arc<RwLock<ProxyStatus>>,
     current_providers: Arc<RwLock<std::collections::HashMap<String, (String, String)>>>,
     gemini_shadow: Arc<GeminiShadowStore>,
@@ -289,8 +293,10 @@ impl RequestForwarder {
         // max_retries 是「失败后重试次数」语义，attempt 上限 = retries + 1。
         // saturating_add 防止 u32::MAX + 1 溢出。
         let max_attempts = (max_retries as usize).saturating_add(1);
+        let model_breakers = ModelBreakerRegistry::new(router.database());
         Self {
             router,
+            model_breakers,
             status,
             current_providers,
             gemini_shadow,
@@ -411,6 +417,50 @@ impl RequestForwarder {
         }))
     }
 
+    async fn release_model_permit(
+        &self,
+        provider: &Provider,
+        app_type: &str,
+        model_permit: &mut Option<(String, bool)>,
+    ) {
+        if let Some((model_id, used)) = model_permit.take() {
+            self.model_breakers
+                .release_neutral(&provider.id, app_type, &model_id, used)
+                .await;
+        }
+    }
+
+    async fn record_model_failure(
+        &self,
+        provider: &Provider,
+        app_type: &str,
+        outbound_model: Option<&str>,
+        error: &ProxyError,
+        model_permit: &mut Option<(String, bool)>,
+    ) {
+        let Some(model_id) = outbound_model else {
+            self.release_model_permit(provider, app_type, model_permit)
+                .await;
+            return;
+        };
+        let used = match model_permit.take() {
+            Some((permitted_model, used)) if permitted_model == model_id => used,
+            Some((permitted_model, used)) => {
+                self.model_breakers
+                    .release_neutral(&provider.id, app_type, &permitted_model, used)
+                    .await;
+                false
+            }
+            None => false,
+        };
+        self.model_breakers
+            .remember_primary_model(&provider.id, app_type, model_id)
+            .await;
+        self.model_breakers
+            .record_failure(&provider.id, app_type, model_id, used, &error.to_string())
+            .await;
+    }
+
     /// 一次上游尝试成功后的统一收尾
     ///
     /// 记录熔断器成功、刷新「当前使用的 provider」、更新成功统计，并在实际使用的
@@ -423,12 +473,35 @@ impl RequestForwarder {
         provider: &Provider,
         app_type_str: &str,
         used_half_open_permit: bool,
+        model_permit: Option<(&str, bool)>,
         success: AttemptSuccess,
     ) -> ForwardResult {
         // 成功：普通闭合熔断状态异步记录，避免阻塞流式首包返回；
         // HalfOpen 探测仍同步等待，保证 permit 与熔断状态及时释放。
         self.record_success_result(&provider.id, app_type_str, used_half_open_permit)
             .await;
+        if let Some(model_id) = success.outbound_model.as_deref() {
+            self.model_breakers
+                .remember_primary_model(&provider.id, app_type_str, model_id)
+                .await;
+            let model_half_open = match model_permit {
+                Some((permitted_model, used)) if permitted_model == model_id => used,
+                Some((permitted_model, used)) => {
+                    self.model_breakers
+                        .release_neutral(&provider.id, app_type_str, permitted_model, used)
+                        .await;
+                    false
+                }
+                None => false,
+            };
+            self.model_breakers
+                .record_success(&provider.id, app_type_str, model_id, model_half_open)
+                .await;
+        } else if let Some((model_id, used)) = model_permit {
+            self.model_breakers
+                .release_neutral(&provider.id, app_type_str, model_id, used)
+                .await;
+        }
 
         // 更新当前应用类型使用的 provider
         {
@@ -635,6 +708,28 @@ impl RequestForwarder {
                 permit.1
             };
 
+            // fallback 模型 ID 在发送前已知；primary 在首轮学到真实出站 ID 后，
+            // 后续请求同样必须先过模型 breaker。
+            let mut model_permit: Option<(String, bool)> = None;
+            let breaker_model = if let Some(model_id) = attempt.model_override.as_deref() {
+                Some(model_id.to_string())
+            } else {
+                self.model_breakers
+                    .known_primary_model(&provider.id, app_type_str)
+                    .await
+            };
+            if let Some(model_id) = breaker_model.as_deref() {
+                let permit = self
+                    .model_breakers
+                    .allow(&provider.id, app_type_str, model_id)
+                    .await;
+                if !permit.allowed {
+                    planner.discard_current_model_attempt();
+                    continue;
+                }
+                model_permit = Some((model_id.to_string(), permit.used_half_open_permit));
+            }
+
             // PRE-SEND 优化器：每个 provider 独立决定是否优化
             // clone body 以避免 Bedrock 优化字段泄漏到非 Bedrock provider（failover 场景）
             let mut provider_body =
@@ -684,7 +779,15 @@ impl RequestForwarder {
             {
                 Ok(success) => {
                     return Ok(self
-                        .finalize_success(provider, app_type_str, used_half_open_permit, success)
+                        .finalize_success(
+                            provider,
+                            app_type_str,
+                            used_half_open_permit,
+                            model_permit
+                                .as_ref()
+                                .map(|(model, used)| (model.as_str(), *used)),
+                            success,
+                        )
                         .await);
                 }
                 Err(AttemptFailure {
@@ -747,6 +850,9 @@ impl RequestForwarder {
                                             provider,
                                             app_type_str,
                                             used_half_open_permit,
+                                            model_permit
+                                                .as_ref()
+                                                .map(|(model, used)| (model.as_str(), *used)),
                                             success,
                                         )
                                         .await);
@@ -771,8 +877,22 @@ impl RequestForwarder {
                                         )
                                         .await
                                     {
-                                        RectifierFailureOutcome::Return(err) => return Err(*err),
+                                        RectifierFailureOutcome::Return(err) => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
+                                            return Err(*err);
+                                        }
                                         RectifierFailureOutcome::Provider => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
                                             planner.record_failure(FailureScope::Provider, None);
                                             provider_permit = None;
                                         }
@@ -780,6 +900,14 @@ impl RequestForwarder {
                                             error,
                                             outbound_model,
                                         } => {
+                                            self.record_model_failure(
+                                                provider,
+                                                app_type_str,
+                                                outbound_model.as_deref(),
+                                                &error,
+                                                &mut model_permit,
+                                            )
+                                            .await;
                                             last_error = Some(error);
                                             last_provider = Some(provider.clone());
                                             planner.record_failure(
@@ -804,6 +932,12 @@ impl RequestForwarder {
                             if rectifier_retried {
                                 log::warn!("[{app_type_str}] [RECT-005] 整流器已触发过，不再重试");
                                 // 释放 HalfOpen permit（不记录熔断器，这是客户端兼容性问题）
+                                self.release_model_permit(
+                                    provider,
+                                    app_type_str,
+                                    &mut model_permit,
+                                )
+                                .await;
                                 return Err(self
                                     .finalize_neutral_failure(
                                         e,
@@ -857,6 +991,9 @@ impl RequestForwarder {
                                                 provider,
                                                 app_type_str,
                                                 used_half_open_permit,
+                                                model_permit
+                                                    .as_ref()
+                                                    .map(|(model, used)| (model.as_str(), *used)),
                                                 success,
                                             )
                                             .await);
@@ -882,9 +1019,21 @@ impl RequestForwarder {
                                             .await
                                         {
                                             RectifierFailureOutcome::Return(err) => {
-                                                return Err(*err)
+                                                self.release_model_permit(
+                                                    provider,
+                                                    app_type_str,
+                                                    &mut model_permit,
+                                                )
+                                                .await;
+                                                return Err(*err);
                                             }
                                             RectifierFailureOutcome::Provider => {
+                                                self.release_model_permit(
+                                                    provider,
+                                                    app_type_str,
+                                                    &mut model_permit,
+                                                )
+                                                .await;
                                                 planner
                                                     .record_failure(FailureScope::Provider, None);
                                                 provider_permit = None;
@@ -893,6 +1042,14 @@ impl RequestForwarder {
                                                 error,
                                                 outbound_model,
                                             } => {
+                                                self.record_model_failure(
+                                                    provider,
+                                                    app_type_str,
+                                                    outbound_model.as_deref(),
+                                                    &error,
+                                                    &mut model_permit,
+                                                )
+                                                .await;
                                                 last_error = Some(error);
                                                 last_provider = Some(provider.clone());
                                                 planner.record_failure(
@@ -920,6 +1077,12 @@ impl RequestForwarder {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-013] budget 整流器已触发过，不再重试"
                                 );
+                                self.release_model_permit(
+                                    provider,
+                                    app_type_str,
+                                    &mut model_permit,
+                                )
+                                .await;
                                 return Err(self
                                     .finalize_neutral_failure(
                                         e,
@@ -935,6 +1098,12 @@ impl RequestForwarder {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-014] budget 整流器触发但无可整流内容，不做无意义重试"
                                 );
+                                self.release_model_permit(
+                                    provider,
+                                    app_type_str,
+                                    &mut model_permit,
+                                )
+                                .await;
                                 return Err(self
                                     .finalize_neutral_failure(
                                         e,
@@ -976,6 +1145,9 @@ impl RequestForwarder {
                                             provider,
                                             app_type_str,
                                             used_half_open_permit,
+                                            model_permit
+                                                .as_ref()
+                                                .map(|(model, used)| (model.as_str(), *used)),
                                             success,
                                         )
                                         .await);
@@ -1000,8 +1172,22 @@ impl RequestForwarder {
                                         )
                                         .await
                                     {
-                                        RectifierFailureOutcome::Return(err) => return Err(*err),
+                                        RectifierFailureOutcome::Return(err) => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
+                                            return Err(*err);
+                                        }
                                         RectifierFailureOutcome::Provider => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
                                             planner.record_failure(FailureScope::Provider, None);
                                             provider_permit = None;
                                         }
@@ -1009,6 +1195,14 @@ impl RequestForwarder {
                                             error,
                                             outbound_model,
                                         } => {
+                                            self.record_model_failure(
+                                                provider,
+                                                app_type_str,
+                                                outbound_model.as_deref(),
+                                                &error,
+                                                &mut model_permit,
+                                            )
+                                            .await;
                                             last_error = Some(error);
                                             last_provider = Some(provider.clone());
                                             planner.record_failure(
@@ -1024,6 +1218,8 @@ impl RequestForwarder {
                     }
 
                     if signature_rectifier_non_retryable_client_error {
+                        self.release_model_permit(provider, app_type_str, &mut model_permit)
+                            .await;
                         return Err(self
                             .finalize_neutral_failure(
                                 e,
@@ -1039,6 +1235,14 @@ impl RequestForwarder {
 
                     match scope {
                         FailureScope::Model => {
+                            self.record_model_failure(
+                                provider,
+                                app_type_str,
+                                outbound_model.as_deref(),
+                                &e,
+                                &mut model_permit,
+                            )
+                            .await;
                             last_error = Some(e);
                             last_provider = Some(provider.clone());
                             let has_model_fallback = if attempt.kind == AttemptKind::ModelFallback {
@@ -1060,6 +1264,8 @@ impl RequestForwarder {
                             continue;
                         }
                         FailureScope::Provider => {
+                            self.release_model_permit(provider, app_type_str, &mut model_permit)
+                                .await;
                             // 可重试：真正的 provider 故障 → 记录失败并更新熔断器/DB 健康度
                             let _ = self
                                 .router
@@ -1095,6 +1301,8 @@ impl RequestForwarder {
                             continue;
                         }
                         FailureScope::Request | FailureScope::ClientAbort => {
+                            self.release_model_permit(provider, app_type_str, &mut model_permit)
+                                .await;
                             // 不可重试：客户端层错误或客户端断连 → 不污染健康度，仅释放 HalfOpen permit
                             return Err(self
                                 .finalize_neutral_failure(
@@ -3889,6 +4097,7 @@ mod tests {
     use http::StatusCode;
     use serde_json::json;
     use std::collections::HashMap;
+
     use std::time::Duration;
 
     fn test_provider_with_type(provider_type: Option<&str>) -> Provider {
@@ -3919,6 +4128,7 @@ mod tests {
 
         RequestForwarder {
             router: Arc::new(ProviderRouter::new(db.clone())),
+            model_breakers: ModelBreakerRegistry::new(db.clone()),
             status: Arc::new(RwLock::new(ProxyStatus::default())),
             current_providers: Arc::new(RwLock::new(HashMap::new())),
             gemini_shadow: Arc::new(GeminiShadowStore::new()),

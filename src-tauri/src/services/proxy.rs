@@ -1345,6 +1345,10 @@ impl ProxyService {
             .clear_provider_health_for_app(app_type_str)
             .await
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
+        self.db
+            .clear_model_route_health_for_app(app_type_str)
+            .await
+            .map_err(|e| format!("清除 {app_type_str} 模型健康状态失败: {e}"))?;
 
         // 5) 若无其它接管，更新旧标志，并停止代理服务
         // 检查是否还有其它 app 的 enabled = true
@@ -1399,6 +1403,8 @@ impl ProxyService {
         // 4) 清除该应用的健康状态
         futures::executor::block_on(self.db.clear_provider_health_for_app(app_type_str))
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
+        futures::executor::block_on(self.db.clear_model_route_health_for_app(app_type_str))
+            .map_err(|e| format!("清除 {app_type_str} 模型健康状态失败: {e}"))?;
 
         // 5) 清旧标志
         let _ = futures::executor::block_on(self.db.set_live_takeover_active(false));
@@ -1780,6 +1786,10 @@ impl ProxyService {
             .clear_all_provider_health()
             .await
             .map_err(|e| format!("重置健康状态失败: {e}"))?;
+        self.db
+            .clear_all_model_route_health()
+            .await
+            .map_err(|e| format!("重置模型健康状态失败: {e}"))?;
 
         // 注意：不清除故障转移队列和开关状态，保留供下次开启代理时使用
         log::info!("代理已停止，Live 配置已恢复");
@@ -1816,6 +1826,10 @@ impl ProxyService {
             .clear_all_provider_health()
             .await
             .map_err(|e| format!("重置健康状态失败: {e}"))?;
+        self.db
+            .clear_all_model_route_health()
+            .await
+            .map_err(|e| format!("重置模型健康状态失败: {e}"))?;
 
         log::info!("代理已停止，Live 配置已恢复（保留代理状态，下次启动将自动恢复）");
         Ok(())
@@ -3977,6 +3991,18 @@ impl ProxyService {
             log::debug!("{app_type} 熔断器配置将在下次代理启动时生效");
         }
         Ok(())
+    }
+
+    /// 与 ProviderRouter 共享同一底层 registry，可供命令侧重置内存模型 breaker。
+    pub async fn reset_model_circuit_breaker(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) {
+        crate::proxy::model_fallback::ModelBreakerRegistry::new(self.db.clone())
+            .reset(provider_id, app_type, model_id)
+            .await;
     }
 
     /// 重置指定 Provider 的熔断器

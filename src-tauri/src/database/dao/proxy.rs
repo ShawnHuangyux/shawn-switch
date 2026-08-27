@@ -700,6 +700,146 @@ impl Database {
         Ok(())
     }
 
+    // ==================== Model Route Health ====================
+
+    pub async fn get_model_route_health(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) -> Result<ModelRouteHealth, AppError> {
+        let result = {
+            let conn = lock_conn!(self.conn);
+            conn.query_row(
+                "SELECT provider_id, app_type, model_id, is_healthy, consecutive_failures,
+                        last_success_at, last_failure_at, last_error, updated_at
+                 FROM model_route_health
+                 WHERE provider_id = ?1 AND app_type = ?2 AND model_id = ?3",
+                rusqlite::params![provider_id, app_type, model_id],
+                |row| {
+                    Ok(ModelRouteHealth {
+                        provider_id: row.get(0)?,
+                        app_type: row.get(1)?,
+                        model_id: row.get(2)?,
+                        is_healthy: row.get::<_, i64>(3)? != 0,
+                        consecutive_failures: row.get::<_, i64>(4)? as u32,
+                        last_success_at: row.get(5)?,
+                        last_failure_at: row.get(6)?,
+                        last_error: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                },
+            )
+        };
+        match result {
+            Ok(health) => Ok(health),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ModelRouteHealth {
+                provider_id: provider_id.to_string(),
+                app_type: app_type.to_string(),
+                model_id: model_id.to_string(),
+                is_healthy: true,
+                consecutive_failures: 0,
+                last_success_at: None,
+                last_failure_at: None,
+                last_error: None,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            }),
+            Err(error) => Err(AppError::Database(error.to_string())),
+        }
+    }
+
+    pub async fn update_model_route_health_with_threshold(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+        success: bool,
+        error_msg: Option<String>,
+        failure_threshold: u32,
+    ) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        let now = chrono::Utc::now().to_rfc3339();
+        let failures = if success {
+            0
+        } else {
+            conn.query_row(
+                "SELECT consecutive_failures FROM model_route_health
+                 WHERE provider_id = ?1 AND app_type = ?2 AND model_id = ?3",
+                rusqlite::params![provider_id, app_type, model_id],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap_or(0)
+                + 1
+        };
+        let is_healthy = success || failures < failure_threshold;
+        let last_success_at = success.then(|| now.clone());
+        let last_failure_at = (!success).then(|| now.clone());
+        conn.execute(
+            "INSERT INTO model_route_health
+             (provider_id, app_type, model_id, is_healthy, consecutive_failures,
+              last_success_at, last_failure_at, last_error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                     COALESCE(?6, (SELECT last_success_at FROM model_route_health
+                                   WHERE provider_id = ?1 AND app_type = ?2 AND model_id = ?3)),
+                     COALESCE(?7, (SELECT last_failure_at FROM model_route_health
+                                   WHERE provider_id = ?1 AND app_type = ?2 AND model_id = ?3)),
+                     ?8, ?9)
+             ON CONFLICT(provider_id, app_type, model_id) DO UPDATE SET
+                 is_healthy = excluded.is_healthy,
+                 consecutive_failures = excluded.consecutive_failures,
+                 last_success_at = excluded.last_success_at,
+                 last_failure_at = excluded.last_failure_at,
+                 last_error = excluded.last_error,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![
+                provider_id,
+                app_type,
+                model_id,
+                is_healthy as i64,
+                failures,
+                last_success_at,
+                last_failure_at,
+                error_msg,
+                now,
+            ],
+        )
+        .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn reset_model_route_health(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "DELETE FROM model_route_health
+             WHERE provider_id = ?1 AND app_type = ?2 AND model_id = ?3",
+            rusqlite::params![provider_id, app_type, model_id],
+        )
+        .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn clear_model_route_health_for_app(&self, app_type: &str) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "DELETE FROM model_route_health WHERE app_type = ?1",
+            [app_type],
+        )
+        .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn clear_all_model_route_health(&self) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute("DELETE FROM model_route_health", [])
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(())
+    }
+
     // ==================== Circuit Breaker Config (Legacy Compatibility) ====================
 
     /// 获取熔断器配置（兼容旧接口，从 claude 行读取）

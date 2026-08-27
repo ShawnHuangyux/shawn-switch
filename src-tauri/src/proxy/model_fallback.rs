@@ -1,9 +1,197 @@
 //! 模型降级规划器与错误分类。
 
 use crate::app_config::AppType;
+use crate::database::Database;
 use crate::provider::Provider;
+use crate::proxy::circuit_breaker::{AllowResult, CircuitBreaker, CircuitBreakerConfig};
 use crate::proxy::ProxyError;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+/// 模型级熔断器注册表，与 ProviderRouter 的 provider 熔断状态完全隔离。
+pub struct ModelBreakerRegistry {
+    db: Arc<Database>,
+    breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
+    known_primary_models: Arc<RwLock<HashMap<String, String>>>,
+    config: CircuitBreakerConfig,
+}
+
+impl ModelBreakerRegistry {
+    pub fn new(db: Arc<Database>) -> Self {
+        use std::sync::{LazyLock, Mutex, Weak};
+        type Breakers = RwLock<HashMap<String, Arc<CircuitBreaker>>>;
+        static REGISTRIES: LazyLock<Mutex<HashMap<usize, Weak<Breakers>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let database_key = Arc::as_ptr(&db) as usize;
+        let breakers = {
+            let mut registries = REGISTRIES
+                .lock()
+                .expect("model breaker registry lock poisoned");
+            registries.retain(|_, registry| registry.strong_count() > 0);
+            registries
+                .get(&database_key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let registry = Arc::new(RwLock::new(HashMap::new()));
+                    registries.insert(database_key, Arc::downgrade(&registry));
+                    registry
+                })
+        };
+        Self {
+            db,
+            breakers,
+            known_primary_models: Arc::new(RwLock::new(HashMap::new())),
+            config: CircuitBreakerConfig::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_config(db: Arc<Database>, config: CircuitBreakerConfig) -> Self {
+        Self {
+            db,
+            breakers: Arc::new(RwLock::new(HashMap::new())),
+            known_primary_models: Arc::new(RwLock::new(HashMap::new())),
+            config,
+        }
+    }
+
+    fn key(provider_id: &str, app_type: &str, model_id: &str) -> String {
+        format!("{app_type}\0{provider_id}\0{model_id}")
+    }
+
+    fn primary_key(provider_id: &str, app_type: &str) -> String {
+        format!("{app_type}\0{provider_id}")
+    }
+
+    pub async fn remember_primary_model(&self, provider_id: &str, app_type: &str, model_id: &str) {
+        self.known_primary_models.write().await.insert(
+            Self::primary_key(provider_id, app_type),
+            model_id.to_string(),
+        );
+    }
+
+    pub async fn known_primary_model(&self, provider_id: &str, app_type: &str) -> Option<String> {
+        self.known_primary_models
+            .read()
+            .await
+            .get(&Self::primary_key(provider_id, app_type))
+            .cloned()
+    }
+
+    async fn breaker(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) -> Arc<CircuitBreaker> {
+        let key = Self::key(provider_id, app_type, model_id);
+        if let Some(breaker) = self.breakers.read().await.get(&key).cloned() {
+            return breaker;
+        }
+        let mut breakers = self.breakers.write().await;
+        breakers
+            .entry(key)
+            .or_insert_with(|| Arc::new(CircuitBreaker::new(self.config.clone())))
+            .clone()
+    }
+
+    pub async fn allow(&self, provider_id: &str, app_type: &str, model_id: &str) -> AllowResult {
+        self.breaker(provider_id, app_type, model_id)
+            .await
+            .allow_request()
+            .await
+    }
+
+    pub async fn reset(&self, provider_id: &str, app_type: &str, model_id: &str) {
+        let key = Self::key(provider_id, app_type, model_id);
+        if let Some(breaker) = self.breakers.write().await.remove(&key) {
+            breaker.reset().await;
+        }
+    }
+
+    pub async fn record_success(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+        used_half_open_permit: bool,
+    ) {
+        self.breaker(provider_id, app_type, model_id)
+            .await
+            .record_success(used_half_open_permit)
+            .await;
+        if let Err(error) = self
+            .db
+            .update_model_route_health_with_threshold(
+                provider_id,
+                app_type,
+                model_id,
+                true,
+                None,
+                self.config.failure_threshold,
+            )
+            .await
+        {
+            log::warn!("[{app_type}] 记录模型成功健康状态失败: provider={provider_id}, model={model_id}, error={error}");
+        }
+    }
+
+    pub async fn record_failure(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+        used_half_open_permit: bool,
+        error: &str,
+    ) {
+        self.breaker(provider_id, app_type, model_id)
+            .await
+            .record_failure(used_half_open_permit)
+            .await;
+        if let Err(db_error) = self
+            .db
+            .update_model_route_health_with_threshold(
+                provider_id,
+                app_type,
+                model_id,
+                false,
+                Some(error.to_string()),
+                self.config.failure_threshold,
+            )
+            .await
+        {
+            log::warn!("[{app_type}] 记录模型失败健康状态失败: provider={provider_id}, model={model_id}, error={db_error}");
+        }
+    }
+
+    pub async fn release_neutral(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+        used_half_open_permit: bool,
+    ) {
+        if used_half_open_permit {
+            self.breaker(provider_id, app_type, model_id)
+                .await
+                .release_half_open_permit();
+        }
+    }
+
+    #[cfg(test)]
+    async fn state(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) -> Option<crate::proxy::circuit_breaker::CircuitState> {
+        let key = Self::key(provider_id, app_type, model_id);
+        let breaker = self.breakers.read().await.get(&key).cloned()?;
+        Some(breaker.get_state().await)
+    }
+}
 
 /// 该 Provider 是否允许模型级 fallback。
 pub fn provider_supports_model_fallback(app_type: &AppType, provider: &Provider) -> bool {
@@ -269,6 +457,27 @@ impl<'a> RouteAttemptPlanner<'a> {
         self.state = PlannerState::AdvanceProvider;
     }
 
+    /// 当前模型候选被其模型熔断器拒绝；不消耗预算，继续同 Provider 的下一模型。
+    pub fn discard_current_model_attempt(&mut self) {
+        if !matches!(self.state, PlannerState::WaitingForResult) {
+            return;
+        }
+        let Some(attempt) = self.last_attempt.take() else {
+            return;
+        };
+        if attempt.kind != AttemptKind::ModelFallback {
+            self.last_attempt = Some(attempt);
+            self.discard_current_attempt();
+            return;
+        }
+        self.model_fallback_attempts = self.model_fallback_attempts.saturating_sub(1);
+        self.state = if self.next_fallback_index < self.fallback_models.len() {
+            PlannerState::FallbacksPending
+        } else {
+            PlannerState::AdvanceProvider
+        };
+    }
+
     /// 回喂上一次尝试的失败结果。模型解析前失败或链未命中时失败安全地换 Provider。
     pub fn record_failure(&mut self, scope: FailureScope, resolved_outbound_model: Option<&str>) {
         if !matches!(self.state, PlannerState::WaitingForResult) {
@@ -343,11 +552,14 @@ impl<'a> RouteAttemptPlanner<'a> {
 mod tests {
     use super::{
         is_model_scoped_error, provider_supports_model_fallback, AttemptKind, FailureScope,
-        RouteAttemptLimits, RouteAttemptPlanner,
+        ModelBreakerRegistry, RouteAttemptLimits, RouteAttemptPlanner,
     };
     use crate::app_config::AppType;
+    use crate::database::Database;
     use crate::provider::{ModelFallbackChain, ModelFallbackPolicy, Provider, ProviderMeta};
+    use crate::proxy::circuit_breaker::{CircuitBreakerConfig, CircuitState};
     use serde_json::json;
+    use std::sync::Arc;
 
     fn provider(id: &str, policy: Option<ModelFallbackPolicy>) -> Provider {
         let mut provider = Provider::with_id(
@@ -702,6 +914,104 @@ mod tests {
         assert_eq!(
             planner.next_attempt().unwrap().model_override.as_deref(),
             Some("glm-5.2")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_breakers_are_isolated_and_persist_model_health() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        for id in ["p1", "p2"] {
+            db.save_provider("claude", &provider(id, None))
+                .expect("save provider");
+        }
+        let registry = ModelBreakerRegistry::with_config(
+            db.clone(),
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                min_requests: u32::MAX,
+                timeout_seconds: 60,
+                ..CircuitBreakerConfig::default()
+            },
+        );
+        let permit = registry.allow("p1", "claude", "m1").await;
+        assert!(permit.allowed);
+        registry
+            .record_failure(
+                "p1",
+                "claude",
+                "m1",
+                permit.used_half_open_permit,
+                "missing",
+            )
+            .await;
+        assert!(!registry.allow("p1", "claude", "m1").await.allowed);
+        assert!(registry.allow("p1", "claude", "m2").await.allowed);
+        assert!(registry.allow("p2", "claude", "m1").await.allowed);
+        assert_eq!(
+            registry.state("p1", "claude", "m1").await,
+            Some(CircuitState::Open)
+        );
+        let health = db
+            .get_model_route_health("p1", "claude", "m1")
+            .await
+            .expect("model health");
+        assert!(!health.is_healthy);
+        assert_eq!(health.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn model_success_recovers_health_and_half_open_neutral_release_frees_permit() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        db.save_provider("claude", &provider("p1", None))
+            .expect("save provider");
+        let registry = ModelBreakerRegistry::with_config(
+            db.clone(),
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_seconds: 0,
+                min_requests: u32::MAX,
+                ..CircuitBreakerConfig::default()
+            },
+        );
+        registry
+            .record_failure("p1", "claude", "m1", false, "missing")
+            .await;
+        let probe = registry.allow("p1", "claude", "m1").await;
+        assert!(probe.allowed && probe.used_half_open_permit);
+        registry.release_neutral("p1", "claude", "m1", true).await;
+        let replacement = registry.allow("p1", "claude", "m1").await;
+        assert!(replacement.allowed && replacement.used_half_open_permit);
+        registry.record_success("p1", "claude", "m1", true).await;
+        assert_eq!(
+            registry.state("p1", "claude", "m1").await,
+            Some(CircuitState::Closed)
+        );
+        assert!(
+            db.get_model_route_health("p1", "claude", "m1")
+                .await
+                .expect("model health")
+                .is_healthy
+        );
+    }
+
+    #[test]
+    fn discarded_open_fallback_does_not_skip_remaining_models() {
+        let providers = vec![
+            provider("p1", Some(policy("m1", &["m2", "m3"]))),
+            provider("p2", None),
+        ];
+        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+        planner.next_attempt().unwrap();
+        planner.record_failure(FailureScope::Model, Some("m1"));
+        assert_eq!(
+            planner.next_attempt().unwrap().model_override.as_deref(),
+            Some("m2")
+        );
+        planner.discard_current_model_attempt();
+        assert_eq!(
+            planner.next_attempt().unwrap().model_override.as_deref(),
+            Some("m3")
         );
     }
 }

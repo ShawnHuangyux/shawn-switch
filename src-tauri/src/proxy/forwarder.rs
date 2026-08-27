@@ -42,6 +42,16 @@ const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 // TODO(phase 4): move these defaults into AppProxyConfig together with the UI controls.
 const DEFAULT_MAX_MODEL_ATTEMPTS_PER_PROVIDER: usize = 3;
 const DEFAULT_MAX_MODEL_FALLBACK_ATTEMPTS_TOTAL: usize = 3;
+const MAX_PRIME_BYTES: usize = 256 * 1024;
+
+fn model_fallback_active(app_type: &AppType, provider: &Provider) -> bool {
+    super::model_fallback::provider_supports_model_fallback(app_type, provider)
+        && provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.model_fallback.as_ref())
+            .is_some_and(|policy| policy.is_effective())
+}
 
 fn model_override_for_wire(model: &str, codex_responses_to_anthropic: bool) -> (&str, bool) {
     let stripped = super::model_mapper::strip_one_m_suffix_for_upstream(model);
@@ -2411,7 +2421,8 @@ impl RequestForwarder {
                 response = self
                     .validate_codex_anthropic_success_response(response)
                     .await?;
-            } else if request_is_streaming
+            } else if model_fallback_active(app_type, provider)
+                && request_is_streaming
                 && (codex_responses_to_anthropic
                     || matches!(resolved_claude_api_format.as_deref(), Some("anthropic")))
             {
@@ -2556,8 +2567,6 @@ impl RequestForwarder {
         &self,
         response: ProxyResponse,
     ) -> Result<ProxyResponse, ProxyError> {
-        const MAX_PRIME_BYTES: usize = 256 * 1024;
-
         let status = response.status();
         let headers = response.headers().clone();
         let mut stream = Box::pin(response.bytes_stream());
@@ -2641,31 +2650,47 @@ impl RequestForwarder {
         let status = response.status();
         let headers = response.headers().clone();
         let timeout = self.streaming_first_byte_timeout;
-        if timeout.is_zero() {
-            return Ok(response);
-        }
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut stream = Box::pin(response.bytes_stream());
         let mut replay_chunks = Vec::new();
         let mut buffer = String::new();
         let mut remainder = Vec::new();
 
         loop {
-            let next = tokio::time::timeout(timeout, stream.next())
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                log::warn!(
+                    "[Claude/Anthropic] semantic stream priming exceeded total time budget; committing buffered stream"
+                );
+                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                return Ok(ProxyResponse::streamed(status, headers, replay));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let next = tokio::time::timeout(remaining.min(timeout), stream.next())
                 .await
-                .map_err(|_| {
-                    ProxyError::Timeout("Anthropic stream semantic start timeout".into())
-                })?;
+                .ok();
+            let Some(next) = next else {
+                log::warn!(
+                    "[Claude/Anthropic] semantic stream priming timed out; committing buffered stream"
+                );
+                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                return Ok(ProxyResponse::streamed(status, headers, replay));
+            };
             let Some(chunk) = next else {
-                return Err(ProxyError::ForwardFailed(
-                    "Anthropic stream ended before semantic output".into(),
-                ));
+                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok));
+                return Ok(ProxyResponse::streamed(status, headers, replay));
             };
             let chunk = chunk.map_err(|error| ProxyError::ForwardFailed(error.to_string()))?;
             crate::proxy::sse::append_utf8_safe(&mut buffer, &mut remainder, &chunk);
             replay_chunks.push(chunk);
 
             while let Some(block) = crate::proxy::sse::take_sse_block(&mut buffer) {
-                let lower = block.to_ascii_lowercase();
+                let event_name = block.lines().find_map(|line| {
+                    crate::proxy::sse::strip_sse_field(line, "event")
+                        .map(str::trim)
+                        .map(str::to_ascii_lowercase)
+                });
+                let event_is_error = event_name.as_deref() == Some("error");
                 let json_error = block.lines().any(|line| {
                     crate::proxy::sse::strip_sse_field(line, "data")
                         .and_then(|data| serde_json::from_str::<Value>(data).ok())
@@ -2673,20 +2698,32 @@ impl RequestForwarder {
                             value.get("type").and_then(Value::as_str) == Some("error")
                         })
                 });
-                if lower.contains("event: error") || json_error {
+                if event_is_error || json_error {
                     return Err(ProxyError::ForwardFailed(format!(
                         "Anthropic stream returned an error before output: {block}"
                     )));
                 }
-                if lower.contains("message_start")
-                    || lower.contains("content_block_start")
-                    || lower.contains("content_block_delta")
-                    || lower.contains("message_stop")
-                {
+                if matches!(
+                    event_name.as_deref(),
+                    Some(
+                        "message_start"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "message_stop"
+                    )
+                ) {
                     let replay =
                         futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
                     return Ok(ProxyResponse::streamed(status, headers, replay));
                 }
+            }
+
+            if replay_chunks.iter().map(Bytes::len).sum::<usize>() >= MAX_PRIME_BYTES {
+                log::warn!(
+                    "[Claude/Anthropic] semantic stream priming exceeded {MAX_PRIME_BYTES} bytes; committing buffered stream"
+                );
+                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                return Ok(ProxyResponse::streamed(status, headers, replay));
             }
         }
     }
@@ -4140,6 +4177,151 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("copilot")
         );
+    }
+
+    #[test]
+    fn anthropic_semantic_prime_is_gated_by_effective_model_fallback() {
+        let provider = Provider::with_id("p1".into(), "P1".into(), json!({}), None);
+        assert!(!model_fallback_active(&AppType::Claude, &provider));
+
+        let mut enabled = provider;
+        enabled.meta = Some(crate::provider::ProviderMeta {
+            model_fallback: Some(crate::provider::ModelFallbackPolicy {
+                enabled: true,
+                chains: vec![crate::provider::ModelFallbackChain {
+                    primary_model: "m1".into(),
+                    fallback_models: vec!["m2".into()],
+                }],
+            }),
+            ..Default::default()
+        });
+        assert!(model_fallback_active(&AppType::Claude, &enabled));
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_rejects_error_event_before_output() {
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"event: error\ndata: {\"type\": \"error\", \"error\": {\"message\": \"boom\"}}\n\n",
+            ))]),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_replays_ping_and_message_start_byte_exactly() {
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let first = Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        let second =
+            Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+        let expected = [first.as_ref(), second.as_ref()].concat();
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([
+                Ok::<Bytes, std::io::Error>(first),
+                Ok::<Bytes, std::io::Error>(second),
+            ]),
+        );
+        let prepared = forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared
+                .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+                .await
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_commits_on_size_and_total_time_budget() {
+        let forwarder = test_forwarder(Duration::from_millis(20), Duration::from_secs(1));
+        let oversized = Bytes::from(vec![b'x'; MAX_PRIME_BYTES]);
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(oversized)]),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_ok());
+
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"event: ping\n\n"))
+            }),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_checks_error_before_size_fail_open() {
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let mut bytes = vec![b'x'; MAX_PRIME_BYTES];
+        bytes.extend_from_slice(b"\nevent: error\ndata: {\"type\":\"error\"}\n\n");
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(bytes))]),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_does_not_commit_on_semantic_words_in_data_text() {
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: ping\ndata: {\"type\":\"ping\",\"text\":\"message_start\"}\n\n",
+                )),
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\"}\n\n",
+                )),
+            ]),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_prime_does_not_match_event_error_in_data_text() {
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"text\":\"event: error\"}\n\n",
+            ))]),
+        );
+        assert!(forwarder
+            .validate_anthropic_stream_start(response)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

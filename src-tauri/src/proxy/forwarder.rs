@@ -2898,9 +2898,7 @@ impl RequestForwarder {
                         })
                 });
                 if event_is_error || json_error {
-                    return Err(ProxyError::ForwardFailed(format!(
-                        "Anthropic stream returned an error before output: {block}"
-                    )));
+                    return Err(upstream_error_from_sse_block(&block, 502));
                 }
                 if matches!(
                     event_name.as_deref(),
@@ -3422,6 +3420,49 @@ fn responses_error_envelope_message(body: &[u8]) -> Option<String> {
     Some(format!("{error_type}: {message}"))
 }
 
+/// 把 SSE 语义错误块转成可被 `is_model_scoped_error` 分类的上游错误。
+///
+/// `body` 优先保存 `data:` 行的 JSON 原文，而不是整个 SSE 块；只有无法
+/// 提取合法 JSON 时才退回整块原文。
+fn upstream_error_from_sse_block(block: &str, default_status: u16) -> ProxyError {
+    let data = block
+        .lines()
+        .filter_map(|line| crate::proxy::sse::strip_sse_field(line, "data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return ProxyError::UpstreamError {
+            status: default_status,
+            body: Some(block.to_string()),
+        };
+    };
+    let error_type = value
+        .get("error")
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str);
+    let status = match error_type {
+        Some("invalid_request_error") => 400,
+        Some("authentication_error") => 401,
+        Some("permission_error") => 403,
+        Some("not_found_error") => 404,
+        Some("request_too_large") => 413,
+        Some("rate_limit_error") => 429,
+        Some("api_error") => 500,
+        Some("overloaded_error") => 529,
+        _ => default_status,
+    };
+    ProxyError::UpstreamError {
+        status,
+        body: Some(data),
+    }
+}
+
+fn responses_upstream_error_from_sse_block(response: &Value, default_status: u16) -> ProxyError {
+    let error = response.get("error").unwrap_or(response);
+    let normalized = serde_json::json!({ "error": error }).to_string();
+    upstream_error_from_sse_block(&format!("data: {normalized}"), default_status)
+}
+
 /// Prompt caching is part of the Codex→Anthropic protocol bridge rather than an
 /// optional Bedrock optimizer. Codex requests do not contain Anthropic
 /// `cache_control`, so keep bridge caching on by default while still honoring the
@@ -3484,39 +3525,12 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
         Some("failed" | "cancelled")
     ) || response.get("error").is_some_and(|error| !error.is_null())
     {
-        let error = response.get("error").unwrap_or(response);
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| error.as_str())
-            .unwrap_or("Responses upstream failed before output");
-        let error_type = error
-            .get("type")
-            .and_then(Value::as_str)
-            .or_else(|| error.get("code").and_then(Value::as_str))
-            .or_else(|| response.get("status").and_then(Value::as_str))
-            .unwrap_or("upstream_error");
-        return Some(Err(ProxyError::TransformError(format!(
-            "Responses upstream {error_type}: {message}"
-        ))));
+        return Some(Err(responses_upstream_error_from_sse_block(response, 502)));
     }
 
     match event {
         "response.failed" | "error" => {
-            let error = response.get("error").unwrap_or(response);
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| error.as_str())
-                .unwrap_or("Responses upstream emitted an error before output");
-            let error_type = error
-                .get("type")
-                .and_then(Value::as_str)
-                .or_else(|| error.get("code").and_then(Value::as_str))
-                .unwrap_or("upstream_error");
-            Some(Err(ProxyError::TransformError(format!(
-                "Responses upstream {error_type}: {message}"
-            ))))
+            Some(Err(responses_upstream_error_from_sse_block(response, 502)))
         }
         "response.created" | "response.in_progress" | "response.queued" => None,
         "" => None,
@@ -5105,7 +5119,18 @@ mod tests {
         );
         assert!(matches!(
             inspect_responses_start_event(failed),
-            Some(Err(ProxyError::TransformError(message))) if message.contains("boom")
+            Some(Err(ProxyError::UpstreamError { status: 502, body: Some(body) }))
+                if body == r#"{"error":{"type":"server_error","message":"boom"}}"#
+        ));
+
+        let model_failed = concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_unavailable\",\"message\":\"missing\"}}}"
+        );
+        assert!(matches!(
+            inspect_responses_start_event(model_failed),
+            Some(Err(ProxyError::UpstreamError { status: 502, body: Some(body) }))
+                if body == r#"{"error":{"code":"model_unavailable","message":"missing"}}"#
         ));
 
         let delta = concat!(
@@ -5113,6 +5138,55 @@ mod tests {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}"
         );
         assert!(matches!(inspect_responses_start_event(delta), Some(Ok(()))));
+    }
+
+    #[test]
+    fn sse_error_helper_maps_anthropic_types_and_preserves_exact_json() {
+        let cases = [
+            ("invalid_request_error", 400),
+            ("authentication_error", 401),
+            ("permission_error", 403),
+            ("not_found_error", 404),
+            ("request_too_large", 413),
+            ("rate_limit_error", 429),
+            ("api_error", 500),
+            ("overloaded_error", 529),
+        ];
+
+        for (error_type, expected_status) in cases {
+            let json =
+                format!(r#"{{"type":"error","error":{{"type":"{error_type}","message":"boom"}}}}"#);
+            let block = format!("event: error\ndata: {json}");
+            assert!(matches!(
+                upstream_error_from_sse_block(&block, 418),
+                ProxyError::UpstreamError { status, body: Some(ref actual) }
+                    if status == expected_status && actual == &json
+            ));
+        }
+    }
+
+    #[test]
+    fn sse_error_helper_uses_default_for_unknown_or_invalid_json() {
+        let unknown_json = r#"{"type":"error","error":{"type":"future_error","message":"boom"}}"#;
+        assert!(matches!(
+            upstream_error_from_sse_block(&format!("event: error\ndata: {unknown_json}"), 502),
+            ProxyError::UpstreamError { status: 502, body: Some(body) }
+                if body == unknown_json
+        ));
+
+        let invalid = "event: error\ndata: not-json";
+        assert!(matches!(
+            upstream_error_from_sse_block(invalid, 503),
+            ProxyError::UpstreamError { status: 503, body: Some(body) }
+                if body == invalid
+        ));
+
+        let no_data = "event: error";
+        assert!(matches!(
+            upstream_error_from_sse_block(no_data, 504),
+            ProxyError::UpstreamError { status: 504, body: Some(body) }
+                if body == no_data
+        ));
     }
 
     #[test]

@@ -174,6 +174,82 @@ async fn send_request(port: u16) -> reqwest::Response {
         .expect("send proxy request")
 }
 
+async fn send_streaming_request(port: u16) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "client-alias",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "test"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("send streaming proxy request")
+}
+
+async fn spawn_anthropic_sse_mock(
+    captured: Arc<Mutex<Vec<CapturedAttempt>>>,
+    unknown_error: bool,
+) -> MockUpstream {
+    async fn handler(
+        State((captured, unknown_error)): State<(Arc<Mutex<Vec<CapturedAttempt>>>, bool)>,
+        body: Bytes,
+    ) -> Response {
+        let body: Value = serde_json::from_slice(&body).expect("parse upstream request body");
+        let model = body["model"].as_str().expect("upstream request has model");
+        captured.lock().await.push(CapturedAttempt {
+            provider: "sse".to_string(),
+            model: model.to_string(),
+        });
+        let payload = if model == "bad-model" {
+            let error_type = if unknown_error {
+                "future_error"
+            } else {
+                "not_found_error"
+            };
+            format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{error_type}\",\"message\":\"model not found\"}}}}\n\n"
+            )
+        } else {
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"good-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            )
+            .to_string()
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(payload))
+            .expect("build SSE response")
+    }
+
+    let app = Router::new()
+        .route("/v1/messages", post(handler))
+        .with_state((captured, unknown_error));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind SSE mock upstream");
+    let addr = listener.local_addr().expect("SSE mock upstream address");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve SSE mock upstream");
+    });
+    MockUpstream {
+        base_url: format!("http://{addr}"),
+        handle,
+    }
+}
+
 async fn send_codex_request(port: u16, model: &str) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/v1/responses"))
@@ -472,4 +548,57 @@ async fn codex_fallback_not_in_catalog_is_restored_after_transform() {
         ],
         "the route override must win even when the Codex catalog transform does not recognize it"
     );
+}
+
+#[tokio::test]
+async fn anthropic_200_sse_not_found_falls_back_to_next_model() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_anthropic_sse_mock(captured.clone(), false).await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider(
+        "claude",
+        &provider("sse", 1, &upstream.base_url, "bad-model", &["good-model"]),
+    )
+    .expect("save provider");
+    db.set_current_provider("claude", "sse")
+        .expect("select provider");
+
+    let (proxy, port) = start_proxy(db).await;
+    let response = send_streaming_request(port).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read successful stream");
+    assert!(body.contains("\"text\":\"ok\""));
+    proxy.stop().await.expect("stop test proxy");
+    assert_eq!(
+        *captured.lock().await,
+        vec![
+            CapturedAttempt {
+                provider: "sse".into(),
+                model: "bad-model".into(),
+            },
+            CapturedAttempt {
+                provider: "sse".into(),
+                model: "good-model".into(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_200_sse_unknown_error_remains_bad_gateway() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_anthropic_sse_mock(captured, true).await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider(
+        "claude",
+        &provider("sse", 1, &upstream.base_url, "bad-model", &["unused-model"]),
+    )
+    .expect("save provider");
+    db.set_current_provider("claude", "sse")
+        .expect("select provider");
+
+    let (proxy, port) = start_proxy(db).await;
+    let response = send_streaming_request(port).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    proxy.stop().await.expect("stop test proxy");
 }

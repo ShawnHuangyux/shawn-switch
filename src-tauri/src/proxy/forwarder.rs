@@ -214,6 +214,8 @@ pub struct RequestForwarder {
     non_streaming_timeout: std::time::Duration,
     /// 流式请求响应头等待超时（秒）
     streaming_first_byte_timeout: std::time::Duration,
+    /// Whether provider-level automatic failover is enabled for this request.
+    auto_failover_enabled: bool,
     /// 单个客户端请求最多尝试的 provider 数。
     ///
     /// 由 `AppProxyConfig.max_retries` (UI: "请求失败时的重试次数, 0-10") 派生：
@@ -290,6 +292,7 @@ impl RequestForwarder {
         copilot_optimizer_config: CopilotOptimizerConfig,
         route_attempt_limits: RouteAttemptLimits,
         timeout_triggers_model_fallback: bool,
+        auto_failover_enabled: bool,
     ) -> Self {
         let model_breakers = ModelBreakerRegistry::new(router.database());
         Self {
@@ -313,6 +316,19 @@ impl RequestForwarder {
             ),
             route_attempt_limits,
             timeout_triggers_model_fallback,
+            auto_failover_enabled,
+        }
+    }
+
+    fn effective_first_byte_timeout(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> std::time::Duration {
+        if self.auto_failover_enabled || model_fallback_active(app_type, provider) {
+            self.streaming_first_byte_timeout
+        } else {
+            std::time::Duration::ZERO
         }
     }
 
@@ -1935,6 +1951,7 @@ impl RequestForwarder {
         );
         let request_is_streaming =
             is_streaming_request(&effective_endpoint, &filtered_body, headers);
+        let effective_first_byte_timeout = self.effective_first_byte_timeout(app_type, provider);
         let force_identity_encoding = needs_transform
             || codex_responses_to_chat
             || codex_responses_to_anthropic
@@ -2568,10 +2585,10 @@ impl RequestForwarder {
             }
             let send = request.body(body_bytes).send();
             let send_result = if request_is_streaming {
-                let header_timeout = if self.streaming_first_byte_timeout.is_zero() {
+                let header_timeout = if effective_first_byte_timeout.is_zero() {
                     timeout
                 } else {
-                    self.streaming_first_byte_timeout
+                    effective_first_byte_timeout
                 };
                 tokio::time::timeout(header_timeout, send)
                     .await
@@ -2610,7 +2627,11 @@ impl RequestForwarder {
 
         if status.is_success() {
             let mut response = self
-                .prepare_success_response_for_failover(response, request_is_streaming)
+                .prepare_success_response_for_failover(
+                    response,
+                    request_is_streaming,
+                    effective_first_byte_timeout,
+                )
                 .await?;
             // Streaming requests normally return SSE. If a compatible gateway
             // explicitly returns JSON instead, buffer and validate it inside the retry
@@ -2625,7 +2646,9 @@ impl RequestForwarder {
                 && (codex_responses_to_anthropic
                     || matches!(resolved_claude_api_format.as_deref(), Some("anthropic")))
             {
-                response = self.validate_anthropic_stream_start(response).await?;
+                response = self
+                    .validate_anthropic_stream_start(response, effective_first_byte_timeout)
+                    .await?;
             } else if matches!(
                 resolved_claude_api_format.as_deref(),
                 Some("openai_responses")
@@ -2639,7 +2662,9 @@ impl RequestForwarder {
                     // Delay committing the downstream stream until the upstream emits
                     // either productive output or a valid non-failure terminal event.
                     // A response.failed/error before output remains failover-safe.
-                    response = self.validate_responses_stream_start(response).await?;
+                    response = self
+                        .validate_responses_stream_start(response, effective_first_byte_timeout)
+                        .await?;
                 }
             }
             Ok((response, resolved_claude_api_format))
@@ -2678,9 +2703,12 @@ impl RequestForwarder {
         &self,
         response: ProxyResponse,
         request_is_streaming: bool,
+        effective_first_byte_timeout: std::time::Duration,
     ) -> Result<ProxyResponse, ProxyError> {
         if request_is_streaming {
-            return self.prime_streaming_response(response).await;
+            return self
+                .prime_streaming_response(response, effective_first_byte_timeout)
+                .await;
         }
 
         if self.non_streaming_timeout.is_zero() {
@@ -2765,6 +2793,7 @@ impl RequestForwarder {
     async fn validate_responses_stream_start(
         &self,
         response: ProxyResponse,
+        effective_first_byte_timeout: std::time::Duration,
     ) -> Result<ProxyResponse, ProxyError> {
         let status = response.status();
         let headers = response.headers().clone();
@@ -2774,15 +2803,15 @@ impl RequestForwarder {
         let mut utf8_remainder = Vec::new();
 
         loop {
-            let next = if self.streaming_first_byte_timeout.is_zero() {
+            let next = if effective_first_byte_timeout.is_zero() {
                 stream.next().await
             } else {
-                tokio::time::timeout(self.streaming_first_byte_timeout, stream.next())
+                tokio::time::timeout(effective_first_byte_timeout, stream.next())
                     .await
                     .map_err(|_| {
                         ProxyError::Timeout(format!(
                             "Responses stream produced no semantic output within {}s",
-                            self.streaming_first_byte_timeout.as_secs()
+                            effective_first_byte_timeout.as_secs()
                         ))
                     })?
             };
@@ -2845,10 +2874,11 @@ impl RequestForwarder {
     async fn validate_anthropic_stream_start(
         &self,
         response: ProxyResponse,
+        effective_first_byte_timeout: std::time::Duration,
     ) -> Result<ProxyResponse, ProxyError> {
         let status = response.status();
         let headers = response.headers().clone();
-        let timeout = self.streaming_first_byte_timeout;
+        let timeout = effective_first_byte_timeout;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut stream = Box::pin(response.bytes_stream());
         let mut replay_chunks = Vec::new();
@@ -2928,14 +2958,15 @@ impl RequestForwarder {
     async fn prime_streaming_response(
         &self,
         response: ProxyResponse,
+        effective_first_byte_timeout: std::time::Duration,
     ) -> Result<ProxyResponse, ProxyError> {
-        if self.streaming_first_byte_timeout.is_zero() {
+        if effective_first_byte_timeout.is_zero() {
             return Ok(response);
         }
 
         let status = response.status();
         let headers = response.headers().clone();
-        let timeout = self.streaming_first_byte_timeout;
+        let timeout = effective_first_byte_timeout;
         let mut stream = Box::pin(response.bytes_stream());
 
         let first = tokio::time::timeout(timeout, stream.next())
@@ -4149,6 +4180,7 @@ mod tests {
             copilot_optimizer_config: CopilotOptimizerConfig::default(),
             non_streaming_timeout,
             streaming_first_byte_timeout,
+            auto_failover_enabled: false,
             route_attempt_limits: RouteAttemptLimits {
                 max_model_attempts_per_provider: 3,
                 max_provider_attempts: 1,
@@ -4156,6 +4188,55 @@ mod tests {
             },
             timeout_triggers_model_fallback: false,
         }
+    }
+
+    fn provider_with_effective_model_fallback() -> Provider {
+        let mut provider = test_provider_with_type(None);
+        provider.meta = Some(crate::provider::ProviderMeta {
+            model_fallback: Some(crate::provider::ModelFallbackPolicy {
+                enabled: true,
+                chains: vec![crate::provider::ModelFallbackChain {
+                    primary_model: "m1".into(),
+                    fallback_models: vec!["m2".into()],
+                }],
+            }),
+            ..Default::default()
+        });
+        provider
+    }
+
+    #[test]
+    fn first_byte_timeout_is_disabled_without_failover_or_model_chain() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        let provider = test_provider_with_type(None);
+
+        assert_eq!(
+            forwarder.effective_first_byte_timeout(&AppType::Claude, &provider),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn first_byte_timeout_is_enabled_by_auto_failover() {
+        let mut forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        forwarder.auto_failover_enabled = true;
+        let provider = test_provider_with_type(None);
+
+        assert_eq!(
+            forwarder.effective_first_byte_timeout(&AppType::Claude, &provider),
+            Duration::from_secs(17)
+        );
+    }
+
+    #[test]
+    fn first_byte_timeout_is_enabled_by_effective_model_chain() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        let provider = provider_with_effective_model_fallback();
+
+        assert_eq!(
+            forwarder.effective_first_byte_timeout(&AppType::Claude, &provider),
+            Duration::from_secs(17)
+        );
     }
 
     fn test_forwarder_with_timeout_model_fallback(enabled: bool) -> RequestForwarder {
@@ -4452,7 +4533,7 @@ mod tests {
             ))]),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_err());
     }
@@ -4473,7 +4554,7 @@ mod tests {
             ]),
         );
         let prepared = forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(
@@ -4496,7 +4577,7 @@ mod tests {
             futures::stream::iter([Ok::<Bytes, std::io::Error>(oversized)]),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_ok());
 
@@ -4509,7 +4590,7 @@ mod tests {
             }),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_ok());
     }
@@ -4525,7 +4606,7 @@ mod tests {
             futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(bytes))]),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_err());
     }
@@ -4546,7 +4627,7 @@ mod tests {
             ]),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_err());
     }
@@ -4562,7 +4643,7 @@ mod tests {
             ))]),
         );
         assert!(forwarder
-            .validate_anthropic_stream_start(response)
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
             .is_ok());
     }
@@ -4580,7 +4661,7 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, false)
+            .prepare_success_response_for_failover(response, false, Duration::from_secs(1))
             .await
             .expect("response should be buffered");
 
@@ -4605,7 +4686,7 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, false)
+            .prepare_success_response_for_failover(response, false, Duration::from_secs(1))
             .await
         {
             Ok(_) => panic!("body read errors should fail the attempt"),
@@ -4628,7 +4709,7 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, true)
+            .prepare_success_response_for_failover(response, true, Duration::from_secs(1))
             .await
             .expect("stream should be primed");
 
@@ -4653,7 +4734,7 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, true)
+            .prepare_success_response_for_failover(response, true, Duration::from_secs(1))
             .await
         {
             Ok(_) => panic!("first chunk errors should fail the attempt"),

@@ -130,6 +130,23 @@ async fn start_proxy_for_app_with_model_limits(
     max_model_attempts_per_provider: u32,
     max_model_fallback_attempts_total: u32,
 ) -> (ProxyService, u16) {
+    start_proxy_for_app_with_options(
+        db,
+        app_type,
+        max_model_attempts_per_provider,
+        max_model_fallback_attempts_total,
+        true,
+    )
+    .await
+}
+
+async fn start_proxy_for_app_with_options(
+    db: Arc<Database>,
+    app_type: &str,
+    max_model_attempts_per_provider: u32,
+    max_model_fallback_attempts_total: u32,
+    auto_failover_enabled: bool,
+) -> (ProxyService, u16) {
     let mut global = db
         .get_global_proxy_config()
         .await
@@ -145,11 +162,12 @@ async fn start_proxy_for_app_with_model_limits(
         .get_proxy_config_for_app(app_type)
         .await
         .expect("read app proxy config");
-    app.auto_failover_enabled = true;
+    app.auto_failover_enabled = auto_failover_enabled;
     app.max_retries = 3;
     app.max_model_attempts_per_provider = max_model_attempts_per_provider;
     app.max_model_fallback_attempts_total = max_model_fallback_attempts_total;
     app.non_streaming_timeout = 10;
+    app.streaming_first_byte_timeout = 2;
     db.update_proxy_config_for_app(app)
         .await
         .expect("enable failover");
@@ -564,6 +582,40 @@ async fn anthropic_200_sse_not_found_falls_back_to_next_model() {
         .expect("select provider");
 
     let (proxy, port) = start_proxy(db).await;
+    let response = send_streaming_request(port).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("read successful stream");
+    assert!(body.contains("\"text\":\"ok\""));
+    proxy.stop().await.expect("stop test proxy");
+    assert_eq!(
+        *captured.lock().await,
+        vec![
+            CapturedAttempt {
+                provider: "sse".into(),
+                model: "bad-model".into(),
+            },
+            CapturedAttempt {
+                provider: "sse".into(),
+                model: "good-model".into(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_model_fallback_primes_sse_when_auto_failover_is_disabled() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_anthropic_sse_mock(captured.clone(), false).await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider(
+        "claude",
+        &provider("sse", 1, &upstream.base_url, "bad-model", &["good-model"]),
+    )
+    .expect("save provider");
+    db.set_current_provider("claude", "sse")
+        .expect("select provider");
+
+    let (proxy, port) = start_proxy_for_app_with_options(db, "claude", 3, 3, false).await;
     let response = send_streaming_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("read successful stream");

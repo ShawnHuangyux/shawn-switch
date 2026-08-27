@@ -214,8 +214,8 @@ pub fn is_model_scoped_error(error: &ProxyError) -> bool {
     let Some(body) = body.as_deref() else {
         return false;
     };
-    // 认证、权限和通用服务端错误不得因 body 偶然携带 model 字段而升级。
-    if !matches!(*status, 400 | 404 | 422 | 429) {
+    // 认证失败换模型无效，且必须优先于任何结构化模型证据。
+    if matches!(*status, 401 | 403) {
         return false;
     }
 
@@ -864,7 +864,7 @@ mod tests {
                 body: Some("unknown model xyz".to_string()),
             }
         ));
-        for status in [401, 403, 500] {
+        for status in [401, 403] {
             assert!(!is_model_scoped_error(
                 &crate::proxy::ProxyError::UpstreamError {
                     status,
@@ -902,6 +902,37 @@ mod tests {
                 "unexpected model scope: {error}"
             );
         }
+    }
+
+    #[test]
+    fn classifier_prioritizes_structured_model_evidence_over_server_status() {
+        // Regression from a real AI Hub relay response observed end-to-end.
+        assert!(is_model_scoped_error(
+            &crate::proxy::ProxyError::UpstreamError {
+                status: 503,
+                body: Some(
+                    r#"{"error":{"code":"model_not_found","type":"new_api_error"}}"#.to_string(),
+                ),
+            }
+        ));
+        assert!(is_model_scoped_error(
+            &crate::proxy::ProxyError::UpstreamError {
+                status: 500,
+                body: Some(r#"{"error":{"code":"model_unavailable"}}"#.to_string()),
+            }
+        ));
+        assert!(!is_model_scoped_error(
+            &crate::proxy::ProxyError::UpstreamError {
+                status: 403,
+                body: Some(r#"{"error":{"code":"model_not_found"}}"#.to_string()),
+            }
+        ));
+        assert!(!is_model_scoped_error(
+            &crate::proxy::ProxyError::UpstreamError {
+                status: 503,
+                body: Some(r#"{"error":{"message":"upstream overloaded"}}"#.to_string()),
+            }
+        ));
     }
 
     #[test]

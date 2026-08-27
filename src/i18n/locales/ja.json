@@ -1384,6 +1384,16 @@
       }
     }
   },
+  "modelFallbackHealth": {
+    "title": "モデルフォールバック",
+    "healthy": "正常",
+    "degraded": "低下",
+    "open": "サーキットオープン",
+    "reset": "モデル状態をリセット",
+    "failures": "連続失敗",
+    "lastFailure": "最終失敗",
+    "lastSuccess": "最終成功"
+  },
   "copilot": {
     "authSection": "GitHub Copilot 認証",
     "authStatus": "認証状態",
@@ -2976,7 +2986,9 @@
       "maxModelAttemptsPerProvider": "プロバイダーごとのモデル試行上限",
       "maxModelAttemptsPerProviderHint": "プライマリを含み、1 でモデルフォールバックを無効化します（1-5）。",
       "maxModelFallbackAttemptsTotal": "モデルフォールバック総試行上限",
-      "maxModelFallbackAttemptsTotalHint": "プロバイダーフェイルオーバーを除くモデルフォールバックのみを数えます（0-10）。"
+      "maxModelFallbackAttemptsTotalHint": "プロバイダーフェイルオーバーを除くモデルフォールバックのみを数えます（0-10）。",
+      "timeoutTriggersModelFallback": "タイムアウトでモデルフォールバック",
+      "timeoutTriggersModelFallbackHint": "有効にすると、タイムアウト時にプロバイダー切替前に次のモデルを試します。"
     },
     "logging": {
       "enabled": "ログ記録が有効になりました",

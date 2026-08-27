@@ -220,6 +220,8 @@ pub struct RequestForwarder {
     /// `max_attempts = max_retries + 1`，所以 max_retries=0 表示仅尝试一家、
     /// max_retries=3（默认）表示最多 4 家。loop 同时受 providers.len() 自然限制。
     route_attempt_limits: RouteAttemptLimits,
+    /// Whether timeout failures advance through the model chain.
+    timeout_triggers_model_fallback: bool,
 }
 
 impl RequestForwarder {
@@ -287,6 +289,7 @@ impl RequestForwarder {
         optimizer_config: OptimizerConfig,
         copilot_optimizer_config: CopilotOptimizerConfig,
         route_attempt_limits: RouteAttemptLimits,
+        timeout_triggers_model_fallback: bool,
     ) -> Self {
         let model_breakers = ModelBreakerRegistry::new(router.database());
         Self {
@@ -309,6 +312,7 @@ impl RequestForwarder {
                 streaming_first_byte_timeout,
             ),
             route_attempt_limits,
+            timeout_triggers_model_fallback,
         }
     }
 
@@ -3069,7 +3073,8 @@ impl RequestForwarder {
         if super::providers::is_codex_official_provider(provider) {
             return FailureScope::Request;
         }
-        let model_scoped = super::model_fallback::is_model_scoped_error(error);
+        let model_scoped = super::model_fallback::is_model_scoped_error(error)
+            || (self.timeout_triggers_model_fallback && matches!(error, ProxyError::Timeout(_)));
         match category {
             ErrorCategory::ClientAbort => FailureScope::ClientAbort,
             ErrorCategory::NonRetryable => {
@@ -4135,7 +4140,30 @@ mod tests {
                 max_provider_attempts: 1,
                 max_model_fallback_attempts_total: 3,
             },
+            timeout_triggers_model_fallback: false,
         }
+    }
+
+    fn test_forwarder_with_timeout_model_fallback(enabled: bool) -> RequestForwarder {
+        let mut forwarder = test_forwarder(Duration::from_secs(600), Duration::from_secs(60));
+        forwarder.timeout_triggers_model_fallback = enabled;
+        forwarder
+    }
+
+    #[test]
+    fn timeout_scope_respects_model_fallback_switch() {
+        let provider = test_provider_with_type(None);
+        let timeout = ProxyError::Timeout("first byte timeout".to_string());
+        assert_eq!(
+            test_forwarder_with_timeout_model_fallback(false)
+                .classify_failure_scope(&timeout, &provider),
+            FailureScope::Provider
+        );
+        assert_eq!(
+            test_forwarder_with_timeout_model_fallback(true)
+                .classify_failure_scope(&timeout, &provider),
+            FailureScope::Model
+        );
     }
 
     #[test]

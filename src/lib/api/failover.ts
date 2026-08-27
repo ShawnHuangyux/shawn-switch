@@ -4,6 +4,7 @@ import type {
   CircuitBreakerConfig,
   CircuitBreakerStats,
   FailoverQueueItem,
+  ModelRouteHealth,
 } from "@/types/proxy";
 
 export interface Provider {
@@ -29,6 +30,22 @@ export const failoverApi = {
     appType: string,
   ): Promise<ProviderHealth> {
     return invoke("get_provider_health", { providerId, appType });
+  },
+
+  async getModelRouteHealth(
+    providerId: string,
+    appType: string,
+    modelId: string,
+  ): Promise<ModelRouteHealth> {
+    return invoke("get_model_route_health", { providerId, appType, modelId });
+  },
+
+  async resetModelRouteHealth(
+    providerId: string,
+    appType: string,
+    modelId: string,
+  ): Promise<void> {
+    return invoke("reset_model_route_health", { providerId, appType, modelId });
   },
 
   // 重置熔断器

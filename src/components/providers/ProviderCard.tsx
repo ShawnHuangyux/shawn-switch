@@ -40,6 +40,7 @@ import { useProviderHealth } from "@/lib/query/failover";
 import { useUsageQuery } from "@/lib/query/queries";
 import { resolveProviderIcon } from "@/utils/providerIcon";
 import { ProviderStatusBadge } from "@/components/providers/ProviderStatusBadge";
+import { ModelFallbackHealth } from "@/components/providers/ModelFallbackHealth";
 import { isAdditiveAppId, isProxyAppId } from "@/config/appConfig";
 
 interface DragHandleProps {
@@ -325,6 +326,22 @@ export function ProviderCard({
     provider.meta?.usage_script?.templateType === "token_plan";
   const hasMultiplePlans =
     usage?.success && usage.data && usage.data.length > 1 && !isTokenPlan;
+
+  const modelFallbackModels = useMemo(() => {
+    const policy = provider.meta?.modelFallback;
+    if (!policy?.enabled) return [];
+    return [
+      ...new Set(
+        (policy.chains ?? [])
+          .flatMap((chain) => [
+            chain.primaryModel,
+            ...(chain.fallbackModels ?? []),
+          ])
+          .map((model) => model.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }, [provider.meta?.modelFallback]);
 
   const [isExpanded, setIsExpanded] = useState(false);
 
@@ -736,6 +753,14 @@ export function ProviderCard({
           </div>
         </div>
       </div>
+
+      {modelFallbackModels.length > 0 && isProxyAppId(appId) && (
+        <ModelFallbackHealth
+          providerId={provider.id}
+          appType={appId}
+          models={modelFallbackModels}
+        />
+      )}
 
       {isExpanded && hasMultiplePlans && (
         <div className="mt-4 pt-4 border-t border-border-default">

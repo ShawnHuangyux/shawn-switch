@@ -228,11 +228,17 @@ impl Database {
                 } else {
                     "3, 3"
                 };
+            let timeout_fallback_column =
+                if Self::has_column(&conn, "proxy_config", "timeout_triggers_model_fallback")? {
+                    "timeout_triggers_model_fallback"
+                } else {
+                    "0"
+                };
             conn.query_row(
                 &format!("SELECT app_type, enabled, auto_failover_enabled,
                         max_retries, streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                         circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                        circuit_error_rate_threshold, circuit_min_requests, {model_limit_columns}
+                        circuit_error_rate_threshold, circuit_min_requests, {model_limit_columns}, {timeout_fallback_column}
                  FROM proxy_config WHERE app_type = ?1"),
                 [app_type],
                 |row| {
@@ -251,6 +257,7 @@ impl Database {
                         circuit_min_requests: row.get::<_, i32>(11)? as u32,
                         max_model_attempts_per_provider: row.get::<_, i32>(12)? as u32,
                         max_model_fallback_attempts_total: row.get::<_, i32>(13)? as u32,
+                        timeout_triggers_model_fallback: row.get::<_, i32>(14)? != 0,
                     })
                 },
             )
@@ -269,6 +276,7 @@ impl Database {
                     max_retries: 3,
                     max_model_attempts_per_provider: 3,
                     max_model_fallback_attempts_total: 3,
+                    timeout_triggers_model_fallback: false,
                     streaming_first_byte_timeout: 60,
                     streaming_idle_timeout: 120,
                     non_streaming_timeout: 600,
@@ -290,6 +298,21 @@ impl Database {
     ) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
 
+        // Some test/import paths open a legacy proxy_config directly without
+        // running startup migrations. Keep writes backward-compatible too.
+        let _ = conn.execute(
+            "ALTER TABLE proxy_config ADD COLUMN max_model_attempts_per_provider INTEGER NOT NULL DEFAULT 3",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE proxy_config ADD COLUMN max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE proxy_config ADD COLUMN timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
         conn.execute(
             "UPDATE proxy_config SET
                 enabled = ?2,
@@ -297,6 +320,7 @@ impl Database {
                 max_retries = ?4,
                 max_model_attempts_per_provider = ?13,
                 max_model_fallback_attempts_total = ?14,
+                timeout_triggers_model_fallback = ?15,
                 streaming_first_byte_timeout = ?5,
                 streaming_idle_timeout = ?6,
                 non_streaming_timeout = ?7,
@@ -322,6 +346,11 @@ impl Database {
                 config.circuit_min_requests as i32,
                 config.max_model_attempts_per_provider as i32,
                 config.max_model_fallback_attempts_total as i32,
+                if config.timeout_triggers_model_fallback {
+                    1
+                } else {
+                    0
+                },
             ],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;

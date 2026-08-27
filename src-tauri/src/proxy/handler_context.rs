@@ -249,6 +249,7 @@ impl RequestContext {
             self.optimizer_config.clone(),
             self.copilot_optimizer_config.clone(),
             route_attempt_limits,
+            self.app_config.timeout_triggers_model_fallback,
         )
     }
 

@@ -30,8 +30,10 @@ async fn app_proxy_config_model_attempt_limits_roundtrip() {
         .expect("read config");
     assert_eq!(config.max_model_attempts_per_provider, 3);
     assert_eq!(config.max_model_fallback_attempts_total, 3);
+    assert!(!config.timeout_triggers_model_fallback);
     config.max_model_attempts_per_provider = 2;
     config.max_model_fallback_attempts_total = 7;
+    config.timeout_triggers_model_fallback = true;
     db.update_proxy_config_for_app(config)
         .await
         .expect("update config");
@@ -41,6 +43,7 @@ async fn app_proxy_config_model_attempt_limits_roundtrip() {
         .expect("read updated config");
     assert_eq!(stored.max_model_attempts_per_provider, 2);
     assert_eq!(stored.max_model_fallback_attempts_total, 7);
+    assert!(stored.timeout_triggers_model_fallback);
 }
 
 #[tokio::test]
@@ -562,11 +565,7 @@ fn schema_create_tables_has_timeout_model_fallback_switch() {
     let conn = Connection::open_in_memory().expect("open memory db");
     Database::create_tables_on_conn(&conn).expect("create tables");
 
-    let column = get_column_info(
-        &conn,
-        "proxy_config",
-        "timeout_triggers_model_fallback",
-    );
+    let column = get_column_info(&conn, "proxy_config", "timeout_triggers_model_fallback");
     assert_eq!(column.notnull, 1);
     assert_eq!(normalize_default(&column.default).as_deref(), Some("0"));
 }

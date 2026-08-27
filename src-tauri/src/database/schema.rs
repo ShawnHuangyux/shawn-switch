@@ -131,6 +131,7 @@ impl Database {
             max_retries INTEGER NOT NULL DEFAULT 3,
             max_model_attempts_per_provider INTEGER NOT NULL DEFAULT 3,
             max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3,
+            timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0,
             streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
             streaming_idle_timeout INTEGER NOT NULL DEFAULT 120, non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
             circuit_failure_threshold INTEGER NOT NULL DEFAULT 4, circuit_success_threshold INTEGER NOT NULL DEFAULT 2,
@@ -406,6 +407,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE proxy_config ADD COLUMN max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE proxy_config ADD COLUMN timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -893,6 +898,7 @@ impl Database {
             max_retries INTEGER NOT NULL DEFAULT 3,
             max_model_attempts_per_provider INTEGER NOT NULL DEFAULT 3,
             max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3,
+            timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0,
             streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
             streaming_idle_timeout INTEGER NOT NULL DEFAULT 120, non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
             circuit_failure_threshold INTEGER NOT NULL DEFAULT 4, circuit_success_threshold INTEGER NOT NULL DEFAULT 2,

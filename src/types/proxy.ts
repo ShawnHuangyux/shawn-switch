@@ -63,6 +63,18 @@ export interface ProviderHealth {
   updated_at: string;
 }
 
+export interface ModelRouteHealth {
+  providerId: string;
+  appType: string;
+  modelId: string;
+  isHealthy: boolean;
+  consecutiveFailures: number;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
 // 熔断器相关类型
 export interface CircuitBreakerConfig {
   failureThreshold: number;
@@ -132,6 +144,7 @@ export interface AppProxyConfig {
   maxRetries: number;
   maxModelAttemptsPerProvider: number;
   maxModelFallbackAttemptsTotal: number;
+  timeoutTriggersModelFallback: boolean;
   streamingFirstByteTimeout: number;
   streamingIdleTimeout: number;
   nonStreamingTimeout: number;

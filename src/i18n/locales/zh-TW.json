@@ -1385,6 +1385,16 @@
       }
     }
   },
+  "modelFallbackHealth": {
+    "title": "模型降級",
+    "healthy": "健康",
+    "degraded": "降級",
+    "open": "熔斷已開啟",
+    "reset": "重設模型健康狀態",
+    "failures": "連續失敗",
+    "lastFailure": "最後失敗",
+    "lastSuccess": "最後成功"
+  },
   "copilot": {
     "authSection": "GitHub Copilot 驗證",
     "authStatus": "驗證狀態",
@@ -2977,7 +2987,9 @@
       "maxModelAttemptsPerProvider": "每個供應商的模型嘗試上限",
       "maxModelAttemptsPerProviderHint": "包含首選模型；設為 1 將停用模型降級（1-5）。",
       "maxModelFallbackAttemptsTotal": "模型降級總嘗試上限",
-      "maxModelFallbackAttemptsTotalHint": "僅計算模型降級，不計算供應商故障轉移（0-10）。"
+      "maxModelFallbackAttemptsTotalHint": "僅計算模型降級，不計算供應商故障轉移（0-10）。",
+      "timeoutTriggersModelFallback": "逾時觸發模型降級",
+      "timeoutTriggersModelFallbackHint": "啟用後，逾時失敗會先嘗試下一個模型，再切換供應商。"
     },
     "logging": {
       "enabled": "日誌紀錄已啟用",

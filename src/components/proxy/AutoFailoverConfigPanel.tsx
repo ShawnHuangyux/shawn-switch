@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Save, Loader2, Info } from "lucide-react";
 import { toast } from "sonner";
@@ -27,6 +28,7 @@ export function AutoFailoverConfigPanel({
     maxRetries: "3",
     maxModelAttemptsPerProvider: "3",
     maxModelFallbackAttemptsTotal: "3",
+    timeoutTriggersModelFallback: false,
     streamingFirstByteTimeout: "60",
     streamingIdleTimeout: "120",
     nonStreamingTimeout: "600",
@@ -43,7 +45,10 @@ export function AutoFailoverConfigPanel({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
         maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
-        maxModelFallbackAttemptsTotal: String(config.maxModelFallbackAttemptsTotal),
+        maxModelFallbackAttemptsTotal: String(
+          config.maxModelFallbackAttemptsTotal,
+        ),
+        timeoutTriggersModelFallback: config.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
         nonStreamingTimeout: String(config.nonStreamingTimeout),
@@ -86,8 +91,12 @@ export function AutoFailoverConfigPanel({
     // 解析原始值
     const raw = {
       maxRetries: parseNum(formData.maxRetries),
-      maxModelAttemptsPerProvider: parseNum(formData.maxModelAttemptsPerProvider),
-      maxModelFallbackAttemptsTotal: parseNum(formData.maxModelFallbackAttemptsTotal),
+      maxModelAttemptsPerProvider: parseNum(
+        formData.maxModelAttemptsPerProvider,
+      ),
+      maxModelFallbackAttemptsTotal: parseNum(
+        formData.maxModelFallbackAttemptsTotal,
+      ),
       streamingFirstByteTimeout: parseNum(formData.streamingFirstByteTimeout),
       streamingIdleTimeout: parseNum(formData.streamingIdleTimeout),
       nonStreamingTimeout: parseNum(formData.nonStreamingTimeout),
@@ -184,6 +193,7 @@ export function AutoFailoverConfigPanel({
         maxRetries: raw.maxRetries,
         maxModelAttemptsPerProvider: raw.maxModelAttemptsPerProvider,
         maxModelFallbackAttemptsTotal: raw.maxModelFallbackAttemptsTotal,
+        timeoutTriggersModelFallback: formData.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: raw.streamingFirstByteTimeout,
         streamingIdleTimeout: raw.streamingIdleTimeout,
         nonStreamingTimeout: raw.nonStreamingTimeout,
@@ -210,7 +220,10 @@ export function AutoFailoverConfigPanel({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
         maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
-        maxModelFallbackAttemptsTotal: String(config.maxModelFallbackAttemptsTotal),
+        maxModelFallbackAttemptsTotal: String(
+          config.maxModelFallbackAttemptsTotal,
+        ),
+        timeoutTriggersModelFallback: config.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
         nonStreamingTimeout: String(config.nonStreamingTimeout),
@@ -294,10 +307,17 @@ export function AutoFailoverConfigPanel({
                 min="1"
                 max="5"
                 value={formData.maxModelAttemptsPerProvider}
-                onChange={(e) => setFormData({ ...formData, maxModelAttemptsPerProvider: e.target.value })}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    maxModelAttemptsPerProvider: e.target.value,
+                  })
+                }
                 disabled={isDisabled}
               />
-              <p className="text-xs text-muted-foreground">{t("proxy.autoFailover.maxModelAttemptsPerProviderHint")}</p>
+              <p className="text-xs text-muted-foreground">
+                {t("proxy.autoFailover.maxModelAttemptsPerProviderHint")}
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -310,10 +330,17 @@ export function AutoFailoverConfigPanel({
                 min="0"
                 max="10"
                 value={formData.maxModelFallbackAttemptsTotal}
-                onChange={(e) => setFormData({ ...formData, maxModelFallbackAttemptsTotal: e.target.value })}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    maxModelFallbackAttemptsTotal: e.target.value,
+                  })
+                }
                 disabled={isDisabled}
               />
-              <p className="text-xs text-muted-foreground">{t("proxy.autoFailover.maxModelFallbackAttemptsTotalHint")}</p>
+              <p className="text-xs text-muted-foreground">
+                {t("proxy.autoFailover.maxModelFallbackAttemptsTotalHint")}
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -342,6 +369,28 @@ export function AutoFailoverConfigPanel({
               </p>
             </div>
           </div>
+        </div>
+
+        <div className="flex items-center justify-between rounded-lg border border-white/10 bg-muted/30 p-4">
+          <div>
+            <Label htmlFor={`timeoutModelFallback-${appType}`}>
+              {t("proxy.autoFailover.timeoutTriggersModelFallback")}
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              {t("proxy.autoFailover.timeoutTriggersModelFallbackHint")}
+            </p>
+          </div>
+          <Switch
+            id={`timeoutModelFallback-${appType}`}
+            checked={formData.timeoutTriggersModelFallback}
+            disabled={isDisabled}
+            onCheckedChange={(checked) =>
+              setFormData({
+                ...formData,
+                timeoutTriggersModelFallback: checked,
+              })
+            }
+          />
         </div>
 
         {/* 超时配置 */}

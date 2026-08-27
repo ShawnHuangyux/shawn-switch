@@ -1384,6 +1384,16 @@
       }
     }
   },
+  "modelFallbackHealth": {
+    "title": "Model Fallback",
+    "healthy": "Healthy",
+    "degraded": "Degraded",
+    "open": "Circuit Open",
+    "reset": "Reset model health",
+    "failures": "Consecutive failures",
+    "lastFailure": "Last failure",
+    "lastSuccess": "Last success"
+  },
   "copilot": {
     "authSection": "GitHub Copilot Authentication",
     "authStatus": "Authentication Status",
@@ -2976,7 +2986,9 @@
       "maxModelAttemptsPerProvider": "Max model attempts per provider",
       "maxModelAttemptsPerProviderHint": "Includes the primary attempt; 1 disables model fallback (1-5).",
       "maxModelFallbackAttemptsTotal": "Max model fallback attempts total",
-      "maxModelFallbackAttemptsTotalHint": "Counts only model fallbacks, not provider failovers (0-10)."
+      "maxModelFallbackAttemptsTotalHint": "Counts only model fallbacks, not provider failovers (0-10).",
+      "timeoutTriggersModelFallback": "Timeouts trigger model fallback",
+      "timeoutTriggersModelFallbackHint": "When enabled, timeout failures try the next model before switching providers."
     },
     "logging": {
       "enabled": "Logging enabled",

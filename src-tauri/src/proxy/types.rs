@@ -187,6 +187,8 @@ pub struct AppProxyConfig {
     pub max_model_attempts_per_provider: u32,
     /// 单次请求最多执行的模型 fallback 次数
     pub max_model_fallback_attempts_total: u32,
+    /// 超时是否触发同 Provider 内模型 fallback（默认关闭）
+    pub timeout_triggers_model_fallback: bool,
     /// 流式首字超时（秒）
     pub streaming_first_byte_timeout: u32,
     /// 流式静默超时（秒）

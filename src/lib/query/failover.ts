@@ -25,6 +25,46 @@ export function useProviderHealth(
   });
 }
 
+export function useModelRouteHealth(
+  providerId: string,
+  appType: string,
+  modelId: string,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["modelRouteHealth", providerId, appType, modelId],
+    queryFn: () =>
+      failoverApi.getModelRouteHealth(providerId, appType, modelId),
+    enabled: enabled && !!providerId && !!appType && !!modelId,
+    refetchInterval: 5000,
+    retry: false,
+  });
+}
+
+export function useResetModelRouteHealth() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      providerId,
+      appType,
+      modelId,
+    }: {
+      providerId: string;
+      appType: string;
+      modelId: string;
+    }) => failoverApi.resetModelRouteHealth(providerId, appType, modelId),
+    onSuccess: (_, variables) =>
+      queryClient.invalidateQueries({
+        queryKey: [
+          "modelRouteHealth",
+          variables.providerId,
+          variables.appType,
+          variables.modelId,
+        ],
+      }),
+  });
+}
+
 /**
  * 重置熔断器
  *

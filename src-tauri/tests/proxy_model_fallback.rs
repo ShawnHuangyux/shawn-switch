@@ -117,10 +117,19 @@ fn provider(
 }
 
 async fn start_proxy(db: Arc<Database>) -> (ProxyService, u16) {
-    start_proxy_for_app(db, "claude").await
+    start_proxy_for_app_with_model_limits(db, "claude", 3, 3).await
 }
 
 async fn start_proxy_for_app(db: Arc<Database>, app_type: &str) -> (ProxyService, u16) {
+    start_proxy_for_app_with_model_limits(db, app_type, 3, 3).await
+}
+
+async fn start_proxy_for_app_with_model_limits(
+    db: Arc<Database>,
+    app_type: &str,
+    max_model_attempts_per_provider: u32,
+    max_model_fallback_attempts_total: u32,
+) -> (ProxyService, u16) {
     let mut global = db
         .get_global_proxy_config()
         .await
@@ -138,6 +147,8 @@ async fn start_proxy_for_app(db: Arc<Database>, app_type: &str) -> (ProxyService
         .expect("read app proxy config");
     app.auto_failover_enabled = true;
     app.max_retries = 3;
+    app.max_model_attempts_per_provider = max_model_attempts_per_provider;
+    app.max_model_fallback_attempts_total = max_model_fallback_attempts_total;
     app.non_streaming_timeout = 10;
     db.update_proxy_config_for_app(app)
         .await
@@ -199,6 +210,30 @@ fn success(model: &str) -> (StatusCode, Value) {
             "usage": {"input_tokens": 1, "output_tokens": 1}
         }),
     )
+}
+
+#[tokio::test]
+async fn per_provider_model_attempt_limit_one_disables_model_fallback() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let p1 = spawn_mock("p1", captured.clone(), |_| model_error()).await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider(
+        "claude",
+        &provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
+    )
+    .expect("save provider");
+    db.set_current_provider("claude", "p1").expect("select p1");
+    let (proxy, port) = start_proxy_for_app_with_model_limits(db, "claude", 1, 3).await;
+    let response = send_request(port).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    proxy.stop().await.expect("stop test proxy");
+    assert_eq!(
+        *captured.lock().await,
+        vec![CapturedAttempt {
+            provider: "p1".into(),
+            model: "p1-m1".into()
+        }]
+    );
 }
 
 #[tokio::test]

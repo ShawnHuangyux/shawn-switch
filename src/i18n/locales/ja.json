@@ -1350,7 +1350,39 @@
     "fetchModelsNotSupported": "このプロバイダーはモデル一覧の取得に対応していません",
     "fetchModelsEndpointNotFound": "利用可能なモデル一覧エンドポイントが見つかりません。Base URL を確認するか、プロバイダーが該当 API を公開しているかご確認ください",
     "fetchModelsTimeout": "リクエストがタイムアウトしました。ネットワーク接続を確認してください",
-    "requiredFields": "プロバイダー名、API エンドポイント、API Key、モデルを入力してください"
+    "requiredFields": "プロバイダー名、API エンドポイント、API Key、モデルを入力してください",
+    "modelFallback": {
+      "title": "モデルフォールバック",
+      "description": "モデル単位のエラー後、同じプロバイダー内の代替モデルを試します。",
+      "enable": "モデルフォールバックを有効化",
+      "takeoverWarning": "このポリシーを有効にするにはローカルルーティングが必要です。",
+      "billingWarning": "再試行は at-least-once で、重複課金が発生する可能性があります。",
+      "streamingWarning": "有効時はストリーム先頭をバッファし、最初のトークンが遅延する可能性があります。",
+      "primaryModel": "Final outbound primary model",
+      "fallbackModel": "Fallback model",
+      "addChain": "Add chain",
+      "removeChain": "Remove chain",
+      "addFallback": "Add fallback",
+      "removeFallback": "Remove fallback",
+      "moveFallbackUp": "Move fallback up",
+      "moveFallbackDown": "Move fallback down",
+      "unknownPrimary": "This primary is not in the known outbound candidates; it will still be saved.",
+      "preview": "Route preview",
+      "previewLabels": {
+        "client": "Client request",
+        "primary": "Mapped primary",
+        "fallback": "Fallback"
+      },
+      "validation": {
+        "tooManyChains": "No more than 10 chains are allowed.",
+        "primaryRequired": "Primary model ID cannot be empty.",
+        "duplicatePrimary": "Primary models must be unique across chains.",
+        "tooManyCandidates": "Each chain can contain at most 5 models including the primary.",
+        "fallbackRequired": "Fallback model ID cannot be empty.",
+        "duplicateCandidate": "Models cannot be duplicated within a chain.",
+        "requiresFallback": "Enabling model fallback requires at least one fallback model."
+      }
+    }
   },
   "copilot": {
     "authSection": "GitHub Copilot 認証",
@@ -2940,7 +2972,11 @@
       "maxRetriesHint": "リクエスト失敗時のリトライ回数（0-10）",
       "streamingFirstByteHint": "最初のデータチャンクを待つ最大時間、範囲 1-120 秒、デフォルト 60 秒",
       "streamingIdleHint": "データチャンク間の最大間隔、範囲 60-600 秒、0 で無効化（途中停止を防止）",
-      "nonStreamingHint": "非ストリーミングリクエストの合計タイムアウト、範囲 60-1200 秒、デフォルト 600 秒（10 分）"
+      "nonStreamingHint": "非ストリーミングリクエストの合計タイムアウト、範囲 60-1200 秒、デフォルト 600 秒（10 分）",
+      "maxModelAttemptsPerProvider": "プロバイダーごとのモデル試行上限",
+      "maxModelAttemptsPerProviderHint": "プライマリを含み、1 でモデルフォールバックを無効化します（1-5）。",
+      "maxModelFallbackAttemptsTotal": "モデルフォールバック総試行上限",
+      "maxModelFallbackAttemptsTotalHint": "プロバイダーフェイルオーバーを除くモデルフォールバックのみを数えます（0-10）。"
     },
     "logging": {
       "enabled": "ログ記録が有効になりました",

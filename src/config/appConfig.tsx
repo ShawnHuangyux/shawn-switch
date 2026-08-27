@@ -68,6 +68,17 @@ export function isProxyAppId(appId: string): appId is ProxyAppId {
   return (PROXY_APP_IDS as string[]).includes(appId);
 }
 
+/** Keep synchronized with Rust provider_supports_model_fallback. */
+export function supportsModelFallback(
+  appId: string,
+  providerCategory?: string,
+): appId is Extract<ProxyAppId, "claude" | "codex" | "grokbuild"> {
+  return (
+    (appId === "claude" || appId === "codex" || appId === "grokbuild") &&
+    !(appId === "codex" && providerCategory === "official")
+  );
+}
+
 export type AdditiveAppId = Extract<
   AppId,
   "opencode" | "openclaw" | "hermes" | "pi"

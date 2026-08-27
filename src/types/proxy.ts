@@ -130,6 +130,8 @@ export interface AppProxyConfig {
   enabled: boolean;
   autoFailoverEnabled: boolean;
   maxRetries: number;
+  maxModelAttemptsPerProvider: number;
+  maxModelFallbackAttemptsTotal: number;
   streamingFirstByteTimeout: number;
   streamingIdleTimeout: number;
   nonStreamingTimeout: number;

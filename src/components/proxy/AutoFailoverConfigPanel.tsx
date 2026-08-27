@@ -25,6 +25,8 @@ export function AutoFailoverConfigPanel({
   const [formData, setFormData] = useState({
     autoFailoverEnabled: false,
     maxRetries: "3",
+    maxModelAttemptsPerProvider: "3",
+    maxModelFallbackAttemptsTotal: "3",
     streamingFirstByteTimeout: "60",
     streamingIdleTimeout: "120",
     nonStreamingTimeout: "600",
@@ -40,6 +42,8 @@ export function AutoFailoverConfigPanel({
       setFormData({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
+        maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
+        maxModelFallbackAttemptsTotal: String(config.maxModelFallbackAttemptsTotal),
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
         nonStreamingTimeout: String(config.nonStreamingTimeout),
@@ -67,6 +71,8 @@ export function AutoFailoverConfigPanel({
     // 定义各字段的有效范围
     const ranges = {
       maxRetries: { min: 0, max: 10 },
+      maxModelAttemptsPerProvider: { min: 1, max: 5 },
+      maxModelFallbackAttemptsTotal: { min: 0, max: 10 },
       streamingFirstByteTimeout: { min: 1, max: 120 },
       streamingIdleTimeout: { min: 0, max: 600 },
       nonStreamingTimeout: { min: 60, max: 1200 },
@@ -80,6 +86,8 @@ export function AutoFailoverConfigPanel({
     // 解析原始值
     const raw = {
       maxRetries: parseNum(formData.maxRetries),
+      maxModelAttemptsPerProvider: parseNum(formData.maxModelAttemptsPerProvider),
+      maxModelFallbackAttemptsTotal: parseNum(formData.maxModelFallbackAttemptsTotal),
       streamingFirstByteTimeout: parseNum(formData.streamingFirstByteTimeout),
       streamingIdleTimeout: parseNum(formData.streamingIdleTimeout),
       nonStreamingTimeout: parseNum(formData.nonStreamingTimeout),
@@ -106,6 +114,16 @@ export function AutoFailoverConfigPanel({
       raw.maxRetries,
       ranges.maxRetries,
       t("proxy.autoFailover.maxRetries", "最大重试次数"),
+    );
+    checkRange(
+      raw.maxModelAttemptsPerProvider,
+      ranges.maxModelAttemptsPerProvider,
+      t("proxy.autoFailover.maxModelAttemptsPerProvider"),
+    );
+    checkRange(
+      raw.maxModelFallbackAttemptsTotal,
+      ranges.maxModelFallbackAttemptsTotal,
+      t("proxy.autoFailover.maxModelFallbackAttemptsTotal"),
     );
     checkRange(
       raw.streamingFirstByteTimeout,
@@ -164,6 +182,8 @@ export function AutoFailoverConfigPanel({
         enabled: config.enabled,
         autoFailoverEnabled: formData.autoFailoverEnabled,
         maxRetries: raw.maxRetries,
+        maxModelAttemptsPerProvider: raw.maxModelAttemptsPerProvider,
+        maxModelFallbackAttemptsTotal: raw.maxModelFallbackAttemptsTotal,
         streamingFirstByteTimeout: raw.streamingFirstByteTimeout,
         streamingIdleTimeout: raw.streamingIdleTimeout,
         nonStreamingTimeout: raw.nonStreamingTimeout,
@@ -189,6 +209,8 @@ export function AutoFailoverConfigPanel({
       setFormData({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
+        maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
+        maxModelFallbackAttemptsTotal: String(config.maxModelFallbackAttemptsTotal),
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
         nonStreamingTimeout: String(config.nonStreamingTimeout),
@@ -260,6 +282,38 @@ export function AutoFailoverConfigPanel({
                   "请求失败时的重试次数（0-10）",
                 )}
               </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor={`maxModelAttemptsPerProvider-${appType}`}>
+                {t("proxy.autoFailover.maxModelAttemptsPerProvider")}
+              </Label>
+              <Input
+                id={`maxModelAttemptsPerProvider-${appType}`}
+                type="number"
+                min="1"
+                max="5"
+                value={formData.maxModelAttemptsPerProvider}
+                onChange={(e) => setFormData({ ...formData, maxModelAttemptsPerProvider: e.target.value })}
+                disabled={isDisabled}
+              />
+              <p className="text-xs text-muted-foreground">{t("proxy.autoFailover.maxModelAttemptsPerProviderHint")}</p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor={`maxModelFallbackAttemptsTotal-${appType}`}>
+                {t("proxy.autoFailover.maxModelFallbackAttemptsTotal")}
+              </Label>
+              <Input
+                id={`maxModelFallbackAttemptsTotal-${appType}`}
+                type="number"
+                min="0"
+                max="10"
+                value={formData.maxModelFallbackAttemptsTotal}
+                onChange={(e) => setFormData({ ...formData, maxModelFallbackAttemptsTotal: e.target.value })}
+                disabled={isDisabled}
+              />
+              <p className="text-xs text-muted-foreground">{t("proxy.autoFailover.maxModelFallbackAttemptsTotalHint")}</p>
             </div>
 
             <div className="space-y-2">

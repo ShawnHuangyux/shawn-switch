@@ -183,6 +183,10 @@ pub struct AppProxyConfig {
     pub auto_failover_enabled: bool,
     /// 最大重试次数
     pub max_retries: u32,
+    /// 单个 Provider 内最多尝试的模型数（包含 primary）
+    pub max_model_attempts_per_provider: u32,
+    /// 单次请求最多执行的模型 fallback 次数
+    pub max_model_fallback_attempts_total: u32,
     /// 流式首字超时（秒）
     pub streaming_first_byte_timeout: u32,
     /// 流式静默超时（秒）

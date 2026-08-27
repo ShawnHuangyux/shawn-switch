@@ -22,6 +22,44 @@ fn insert_test_provider(db: &Database, id: &str, app_type: &str) {
 }
 
 #[tokio::test]
+async fn app_proxy_config_model_attempt_limits_roundtrip() {
+    let db = Database::memory().expect("memory database");
+    let mut config = db
+        .get_proxy_config_for_app("claude")
+        .await
+        .expect("read config");
+    assert_eq!(config.max_model_attempts_per_provider, 3);
+    assert_eq!(config.max_model_fallback_attempts_total, 3);
+    config.max_model_attempts_per_provider = 2;
+    config.max_model_fallback_attempts_total = 7;
+    db.update_proxy_config_for_app(config)
+        .await
+        .expect("update config");
+    let stored = db
+        .get_proxy_config_for_app("claude")
+        .await
+        .expect("read updated config");
+    assert_eq!(stored.max_model_attempts_per_provider, 2);
+    assert_eq!(stored.max_model_fallback_attempts_total, 7);
+}
+
+#[tokio::test]
+async fn app_proxy_config_legacy_table_without_model_limits_uses_defaults() {
+    let db = Database::memory().expect("memory database");
+    {
+        let conn = db.conn.lock().expect("lock database");
+        conn.execute_batch("ALTER TABLE proxy_config DROP COLUMN max_model_attempts_per_provider; ALTER TABLE proxy_config DROP COLUMN max_model_fallback_attempts_total;")
+            .expect("simulate legacy table");
+    }
+    let config = db
+        .get_proxy_config_for_app("claude")
+        .await
+        .expect("legacy table readable");
+    assert_eq!(config.max_model_attempts_per_provider, 3);
+    assert_eq!(config.max_model_fallback_attempts_total, 3);
+}
+
+#[tokio::test]
 async fn model_route_health_dao_tracks_resets_and_cleans_ephemeral_state() {
     let db = Database::memory().expect("memory database");
     insert_test_provider(&db, "provider-a", "claude");
@@ -517,6 +555,20 @@ fn schema_create_tables_include_pricing_model_columns() {
     let request_model = get_column_info(&conn, "proxy_request_logs", "request_model");
     assert_eq!(request_model.r#type, "TEXT");
     assert_eq!(request_model.notnull, 0);
+}
+
+#[test]
+fn schema_create_tables_has_timeout_model_fallback_switch() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    Database::create_tables_on_conn(&conn).expect("create tables");
+
+    let column = get_column_info(
+        &conn,
+        "proxy_config",
+        "timeout_triggers_model_fallback",
+    );
+    assert_eq!(column.notnull, 1);
+    assert_eq!(normalize_default(&column.default).as_deref(), Some("0"));
 }
 
 #[test]

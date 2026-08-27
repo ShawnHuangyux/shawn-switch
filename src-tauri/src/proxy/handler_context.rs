@@ -223,6 +223,14 @@ impl RequestContext {
             0
         };
 
+        let route_attempt_limits = super::model_fallback::RouteAttemptLimits {
+            max_provider_attempts: (max_retries as usize).saturating_add(1),
+            max_model_attempts_per_provider: self.app_config.max_model_attempts_per_provider
+                as usize,
+            max_model_fallback_attempts_total: self.app_config.max_model_fallback_attempts_total
+                as usize,
+        };
+
         RequestForwarder::new(
             state.provider_router.clone(),
             non_streaming_timeout,
@@ -240,7 +248,7 @@ impl RequestContext {
             self.rectifier_config.clone(),
             self.optimizer_config.clone(),
             self.copilot_optimizer_config.clone(),
-            max_retries,
+            route_attempt_limits,
         )
     }
 

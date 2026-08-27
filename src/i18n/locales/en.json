@@ -1350,7 +1350,39 @@
     "fetchModelsNotSupported": "This provider does not support fetching model list",
     "fetchModelsEndpointNotFound": "No reachable models endpoint found. Please check the Base URL or confirm whether the provider exposes this API.",
     "fetchModelsTimeout": "Request timed out, please check network connection",
-    "requiredFields": "Please fill in provider name, API endpoint, API Key and model"
+    "requiredFields": "Please fill in provider name, API endpoint, API Key and model",
+    "modelFallback": {
+      "title": "Model fallback",
+      "description": "Try alternate models within this provider after a model-scoped failure.",
+      "enable": "Enable model fallback",
+      "takeoverWarning": "Local routing takeover is required for this policy to take effect.",
+      "billingWarning": "Retries are at-least-once and may create duplicate billable requests.",
+      "streamingWarning": "Enabled fallback buffers the initial stream and may increase first-token latency.",
+      "primaryModel": "Final outbound primary model",
+      "fallbackModel": "Fallback model",
+      "addChain": "Add chain",
+      "removeChain": "Remove chain",
+      "addFallback": "Add fallback",
+      "removeFallback": "Remove fallback",
+      "moveFallbackUp": "Move fallback up",
+      "moveFallbackDown": "Move fallback down",
+      "unknownPrimary": "This primary is not in the known outbound candidates; it will still be saved.",
+      "preview": "Route preview",
+      "previewLabels": {
+        "client": "Client request",
+        "primary": "Mapped primary",
+        "fallback": "Fallback"
+      },
+      "validation": {
+        "tooManyChains": "No more than 10 chains are allowed.",
+        "primaryRequired": "Primary model ID cannot be empty.",
+        "duplicatePrimary": "Primary models must be unique across chains.",
+        "tooManyCandidates": "Each chain can contain at most 5 models including the primary.",
+        "fallbackRequired": "Fallback model ID cannot be empty.",
+        "duplicateCandidate": "Models cannot be duplicated within a chain.",
+        "requiresFallback": "Enabling model fallback requires at least one fallback model."
+      }
+    }
   },
   "copilot": {
     "authSection": "GitHub Copilot Authentication",
@@ -2940,7 +2972,11 @@
       "maxRetriesHint": "Number of retries on request failure (0-10)",
       "streamingFirstByteHint": "Max time to wait for first data chunk, range 1-120s, default 60s",
       "streamingIdleHint": "Max interval between data chunks, range 60-600s, 0 to disable (prevents mid-stream stalls)",
-      "nonStreamingHint": "Total timeout for non-streaming requests, range 60-1200s, default 600s (10 min)"
+      "nonStreamingHint": "Total timeout for non-streaming requests, range 60-1200s, default 600s (10 min)",
+      "maxModelAttemptsPerProvider": "Max model attempts per provider",
+      "maxModelAttemptsPerProviderHint": "Includes the primary attempt; 1 disables model fallback (1-5).",
+      "maxModelFallbackAttemptsTotal": "Max model fallback attempts total",
+      "maxModelFallbackAttemptsTotalHint": "Counts only model fallbacks, not provider failovers (0-10)."
     },
     "logging": {
       "enabled": "Logging enabled",

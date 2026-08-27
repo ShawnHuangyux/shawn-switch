@@ -41,9 +41,7 @@ use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
-// TODO(phase 4): move these defaults into AppProxyConfig together with the UI controls.
-const DEFAULT_MAX_MODEL_ATTEMPTS_PER_PROVIDER: usize = 3;
-const DEFAULT_MAX_MODEL_FALLBACK_ATTEMPTS_TOTAL: usize = 3;
+
 const MAX_PRIME_BYTES: usize = 256 * 1024;
 
 fn model_fallback_active(app_type: &AppType, provider: &Provider) -> bool {
@@ -221,7 +219,7 @@ pub struct RequestForwarder {
     /// 由 `AppProxyConfig.max_retries` (UI: "请求失败时的重试次数, 0-10") 派生：
     /// `max_attempts = max_retries + 1`，所以 max_retries=0 表示仅尝试一家、
     /// max_retries=3（默认）表示最多 4 家。loop 同时受 providers.len() 自然限制。
-    max_attempts: usize,
+    route_attempt_limits: RouteAttemptLimits,
 }
 
 impl RequestForwarder {
@@ -288,11 +286,8 @@ impl RequestForwarder {
         rectifier_config: RectifierConfig,
         optimizer_config: OptimizerConfig,
         copilot_optimizer_config: CopilotOptimizerConfig,
-        max_retries: u32,
+        route_attempt_limits: RouteAttemptLimits,
     ) -> Self {
-        // max_retries 是「失败后重试次数」语义，attempt 上限 = retries + 1。
-        // saturating_add 防止 u32::MAX + 1 溢出。
-        let max_attempts = (max_retries as usize).saturating_add(1);
         let model_breakers = ModelBreakerRegistry::new(router.database());
         Self {
             router,
@@ -313,7 +308,7 @@ impl RequestForwarder {
             streaming_first_byte_timeout: std::time::Duration::from_secs(
                 streaming_first_byte_timeout,
             ),
-            max_attempts,
+            route_attempt_limits,
         }
     }
 
@@ -658,15 +653,7 @@ impl RequestForwarder {
 
         // 单 Provider 场景下跳过熔断器检查（故障转移关闭时）
         let bypass_circuit_breaker = providers.len() == 1;
-        let mut planner = RouteAttemptPlanner::new(
-            &providers,
-            app_type,
-            RouteAttemptLimits {
-                max_model_attempts_per_provider: DEFAULT_MAX_MODEL_ATTEMPTS_PER_PROVIDER,
-                max_provider_attempts: self.max_attempts,
-                max_model_fallback_attempts_total: DEFAULT_MAX_MODEL_FALLBACK_ATTEMPTS_TOTAL,
-            },
-        );
+        let mut planner = RouteAttemptPlanner::new(&providers, app_type, self.route_attempt_limits);
         // 一个 Provider 的 primary + model fallback 链共享同一 HalfOpen permit。
         let mut provider_permit: Option<(usize, bool)> = None;
 
@@ -4143,7 +4130,11 @@ mod tests {
             copilot_optimizer_config: CopilotOptimizerConfig::default(),
             non_streaming_timeout,
             streaming_first_byte_timeout,
-            max_attempts: 1,
+            route_attempt_limits: RouteAttemptLimits {
+                max_model_attempts_per_provider: 3,
+                max_provider_attempts: 1,
+                max_model_fallback_attempts_total: 3,
+            },
         }
     }
 

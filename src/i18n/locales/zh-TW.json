@@ -1351,7 +1351,39 @@
     "fetchModelsNotSupported": "該供應商不支援取得模型清單",
     "fetchModelsEndpointNotFound": "未找到可用的模型清單端點，請檢查 Base URL 或確認供應商是否開放該 API",
     "fetchModelsTimeout": "請求逾時，請檢查網路連線",
-    "requiredFields": "請填寫供應商名稱、API 位址、API Key 和模型"
+    "requiredFields": "請填寫供應商名稱、API 位址、API Key 和模型",
+    "modelFallback": {
+      "title": "模型自動降級",
+      "description": "模型級錯誤後在同一供應商內嘗試備用模型。",
+      "enable": "啟用模型自動降級",
+      "takeoverWarning": "需要啟用本機路由接管，此策略才會生效。",
+      "billingWarning": "重試為至少一次語義，可能產生重複計費請求。",
+      "streamingWarning": "啟用後會緩衝串流首段，並可能增加首 Token 延遲。",
+      "primaryModel": "Final outbound primary model",
+      "fallbackModel": "Fallback model",
+      "addChain": "Add chain",
+      "removeChain": "Remove chain",
+      "addFallback": "Add fallback",
+      "removeFallback": "Remove fallback",
+      "moveFallbackUp": "Move fallback up",
+      "moveFallbackDown": "Move fallback down",
+      "unknownPrimary": "This primary is not in the known outbound candidates; it will still be saved.",
+      "preview": "Route preview",
+      "previewLabels": {
+        "client": "Client request",
+        "primary": "Mapped primary",
+        "fallback": "Fallback"
+      },
+      "validation": {
+        "tooManyChains": "No more than 10 chains are allowed.",
+        "primaryRequired": "Primary model ID cannot be empty.",
+        "duplicatePrimary": "Primary models must be unique across chains.",
+        "tooManyCandidates": "Each chain can contain at most 5 models including the primary.",
+        "fallbackRequired": "Fallback model ID cannot be empty.",
+        "duplicateCandidate": "Models cannot be duplicated within a chain.",
+        "requiresFallback": "Enabling model fallback requires at least one fallback model."
+      }
+    }
   },
   "copilot": {
     "authSection": "GitHub Copilot 驗證",
@@ -2941,7 +2973,11 @@
       "maxRetriesHint": "請求失敗時的重試次數（0-10）",
       "streamingFirstByteHint": "等待首個資料區塊的最大時間，範圍 1-120 秒，預設 60 秒",
       "streamingIdleHint": "資料區塊之間的最大間隔，範圍 60-600 秒，填 0 停用（防止中途卡住）",
-      "nonStreamingHint": "非串流請求的總逾時時間，範圍 60-1200 秒，預設 600 秒（10 分鐘）"
+      "nonStreamingHint": "非串流請求的總逾時時間，範圍 60-1200 秒，預設 600 秒（10 分鐘）",
+      "maxModelAttemptsPerProvider": "每個供應商的模型嘗試上限",
+      "maxModelAttemptsPerProviderHint": "包含首選模型；設為 1 將停用模型降級（1-5）。",
+      "maxModelFallbackAttemptsTotal": "模型降級總嘗試上限",
+      "maxModelFallbackAttemptsTotalHint": "僅計算模型降級，不計算供應商故障轉移（0-10）。"
     },
     "logging": {
       "enabled": "日誌紀錄已啟用",

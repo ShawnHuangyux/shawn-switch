@@ -1350,7 +1350,39 @@
     "fetchModelsNotSupported": "该供应商不支持获取模型列表",
     "fetchModelsEndpointNotFound": "未找到可用的模型列表端点，请检查 Base URL 或确认供应商是否开放该接口",
     "fetchModelsTimeout": "请求超时，请检查网络连接",
-    "requiredFields": "请填写供应商名称、API 地址、API Key 和模型"
+    "requiredFields": "请填写供应商名称、API 地址、API Key 和模型",
+    "modelFallback": {
+      "title": "模型自动降级",
+      "description": "模型级错误后在同一供应商内尝试备用模型。",
+      "enable": "启用模型自动降级",
+      "takeoverWarning": "需要启用本地路由接管，此策略才会生效。",
+      "billingWarning": "重试为至少一次语义，可能产生重复计费请求。",
+      "streamingWarning": "启用后会缓冲流式首段，并可能增加首 Token 延迟。",
+      "primaryModel": "Final outbound primary model",
+      "fallbackModel": "Fallback model",
+      "addChain": "Add chain",
+      "removeChain": "Remove chain",
+      "addFallback": "Add fallback",
+      "removeFallback": "Remove fallback",
+      "moveFallbackUp": "Move fallback up",
+      "moveFallbackDown": "Move fallback down",
+      "unknownPrimary": "This primary is not in the known outbound candidates; it will still be saved.",
+      "preview": "Route preview",
+      "previewLabels": {
+        "client": "Client request",
+        "primary": "Mapped primary",
+        "fallback": "Fallback"
+      },
+      "validation": {
+        "tooManyChains": "No more than 10 chains are allowed.",
+        "primaryRequired": "Primary model ID cannot be empty.",
+        "duplicatePrimary": "Primary models must be unique across chains.",
+        "tooManyCandidates": "Each chain can contain at most 5 models including the primary.",
+        "fallbackRequired": "Fallback model ID cannot be empty.",
+        "duplicateCandidate": "Models cannot be duplicated within a chain.",
+        "requiresFallback": "Enabling model fallback requires at least one fallback model."
+      }
+    }
   },
   "copilot": {
     "authSection": "GitHub Copilot 认证",
@@ -2940,7 +2972,11 @@
       "maxRetriesHint": "请求失败时的重试次数（0-10）",
       "streamingFirstByteHint": "等待首个数据块的最大时间，范围 1-120 秒，默认 60 秒",
       "streamingIdleHint": "数据块之间的最大间隔，范围 60-600 秒，填 0 禁用（防止中途卡住）",
-      "nonStreamingHint": "非流式请求的总超时时间，范围 60-1200 秒，默认 600 秒（10 分钟）"
+      "nonStreamingHint": "非流式请求的总超时时间，范围 60-1200 秒，默认 600 秒（10 分钟）",
+      "maxModelAttemptsPerProvider": "每个供应商的模型尝试上限",
+      "maxModelAttemptsPerProviderHint": "包含首选模型；设为 1 将禁用模型降级（1-5）。",
+      "maxModelFallbackAttemptsTotal": "模型降级总尝试上限",
+      "maxModelFallbackAttemptsTotalHint": "仅计算模型降级，不计算供应商故障转移（0-10）。"
     },
     "logging": {
       "enabled": "日志记录已启用",

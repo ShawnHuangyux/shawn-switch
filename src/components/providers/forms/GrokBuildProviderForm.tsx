@@ -27,6 +27,7 @@ import type {
   PromptCacheRoutingMode,
   ProviderCategory,
   ProviderMeta,
+  ModelFallbackPolicy,
 } from "@/types";
 import type { ProviderFormProps, ProviderFormValues } from "./ProviderForm";
 import { BasicFormFields } from "./BasicFormFields";
@@ -52,6 +53,8 @@ import {
 } from "@/utils/grokBuildConfig";
 import { resolveProviderIcon } from "@/utils/providerIcon";
 import { GROKBUILD_OFFICIAL_PROVIDER_ID } from "@/utils/providerCapabilities";
+import { ModelFallbackEditor, validateModelFallbackPolicy } from "./ModelFallbackEditor";
+import { buildModelFallbackCandidates } from "./modelFallbackHelpers";
 
 type GrokBuildProviderFormProps = Omit<ProviderFormProps, "appId">;
 
@@ -101,6 +104,9 @@ export function GrokBuildProviderForm({
   const [profile, setProfile] = useState(initialConfig.model);
   const [upstreamModel, setUpstreamModel] = useState(
     initialConfig.upstreamModel ?? initialConfig.model,
+  );
+  const [modelFallback, setModelFallback] = useState<ModelFallbackPolicy | undefined>(
+    initialData?.meta?.modelFallback,
   );
   const [baseUrl, setBaseUrl] = useState(initialConfig.baseUrl);
   const [apiKey, setApiKey] = useState(initialConfig.apiKey);
@@ -301,6 +307,13 @@ export function GrokBuildProviderForm({
   };
 
   const handleSubmit = async (values: ProviderFormData) => {
+    if (category !== "official" && modelFallback) {
+      const validationError = validateModelFallbackPolicy(modelFallback);
+      if (validationError) {
+        toast.error(t(`providerForm.modelFallback.validation.${validationError}`));
+        return;
+      }
+    }
     const name = values.name.trim();
 
     // 官方条目：config 快照原样透传（新增时为空），不做自定义模型字段校验，
@@ -399,6 +412,7 @@ export function GrokBuildProviderForm({
         Number.isInteger(parsedMaxOutputTokens) && parsedMaxOutputTokens > 0
           ? parsedMaxOutputTokens
           : undefined,
+      modelFallback,
     };
     if (!providerId && Object.keys(customEndpoints).length > 0) {
       meta.custom_endpoints = customEndpoints;
@@ -553,6 +567,16 @@ export function GrokBuildProviderForm({
             </FormItem>
           )}
         />
+
+        {category !== "official" && (
+          <ModelFallbackEditor
+            value={modelFallback}
+            onChange={setModelFallback}
+            candidates={buildModelFallbackCandidates("grokbuild", undefined, [upstreamModel])}
+            clientModel={profile}
+            localRoutingEnabled
+          />
+        )}
 
         {showButtons && (
           <div className="flex justify-end gap-2">

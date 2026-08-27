@@ -10,6 +10,7 @@ use super::{
     failover_switch::FailoverSwitchManager,
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
+    model_fallback::{AttemptKind, FailureScope, RouteAttemptLimits, RouteAttemptPlanner},
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore, get_adapter,
@@ -38,6 +39,14 @@ use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
+// TODO(phase 4): move these defaults into AppProxyConfig together with the UI controls.
+const DEFAULT_MAX_MODEL_ATTEMPTS_PER_PROVIDER: usize = 3;
+const DEFAULT_MAX_MODEL_FALLBACK_ATTEMPTS_TOTAL: usize = 3;
+
+fn model_override_for_wire(model: &str, codex_responses_to_anthropic: bool) -> (&str, bool) {
+    let stripped = super::model_mapper::strip_one_m_suffix_for_upstream(model);
+    (stripped, codex_responses_to_anthropic && stripped != model)
+}
 
 fn validate_codex_official_authorization(
     headers: &http::HeaderMap,
@@ -79,6 +88,15 @@ fn validate_codex_official_authorization(
     }
 }
 
+enum RectifierFailureOutcome {
+    Provider,
+    Model {
+        error: ProxyError,
+        outbound_model: Option<String>,
+    },
+    Return(Box<ForwardError>),
+}
+
 pub struct ForwardResult {
     pub response: ProxyResponse,
     pub provider: Provider,
@@ -96,6 +114,27 @@ pub struct ForwardResult {
 pub struct ForwardError {
     pub error: ProxyError,
     pub provider: Option<Provider>,
+}
+
+/// 单次上游尝试成功的产物
+pub(crate) struct AttemptSuccess {
+    response: ProxyResponse,
+    claude_api_format: Option<String>,
+    /// 实际发往上游的模型名（所有映射/改写之后）
+    outbound_model: Option<String>,
+}
+
+/// 单次上游尝试失败的产物
+///
+/// 除错误本身外，带回失败前已解析出的实际出站模型名。`None` 表示请求在模型
+/// 解析之前就失败了（base_url 提取、Codex 官方鉴权校验、Claude Desktop 模型
+/// 路由未命中等）。
+///
+/// 成功路径一直能拿到出站模型名，失败路径此前会丢弃它 —— 调用方无法知道刚才
+/// 究竟把哪个模型发了出去。模型级重试需要这个信息来决定下一个候选。
+pub(crate) struct AttemptFailure {
+    error: ProxyError,
+    outbound_model: Option<String>,
 }
 
 /// 活跃连接 RAII guard
@@ -310,16 +349,18 @@ impl RequestForwarder {
         app_type_str: &str,
         used_half_open_permit: bool,
         rectifier_label: &str,
+        outbound_model: Option<String>,
         last_error: &mut Option<ProxyError>,
         last_provider: &mut Option<Provider>,
-    ) -> Option<ForwardError> {
-        // Provider 错误：本家上游/网络确实出问题，下一家 provider 可能可用 → 继续故障转移。
-        // 客户端错误：整流后请求仍违法，下一家也修不好 → 直接返回。
-        let is_provider_error = match &retry_err {
-            ProxyError::Timeout(_) | ProxyError::ForwardFailed(_) => true,
-            ProxyError::UpstreamError { status, .. } => *status >= 500,
-            _ => false,
-        };
+    ) -> RectifierFailureOutcome {
+        let scope = self.classify_failure_scope(&retry_err, provider);
+        if scope == FailureScope::Model {
+            return RectifierFailureOutcome::Model {
+                error: retry_err,
+                outbound_model,
+            };
+        }
+        let is_provider_error = scope == FailureScope::Provider;
 
         if is_provider_error {
             let _ = self
@@ -341,7 +382,7 @@ impl RequestForwarder {
             }
             *last_error = Some(retry_err);
             *last_provider = Some(provider.clone());
-            return None;
+            return RectifierFailureOutcome::Provider;
         }
 
         self.router
@@ -354,10 +395,104 @@ impl RequestForwarder {
             status.success_rate =
                 (status.success_requests as f32 / status.total_requests as f32) * 100.0;
         }
-        Some(ForwardError {
+        RectifierFailureOutcome::Return(Box::new(ForwardError {
             error: retry_err,
             provider: Some(provider.clone()),
-        })
+        }))
+    }
+
+    /// 一次上游尝试成功后的统一收尾
+    ///
+    /// 记录熔断器成功、刷新「当前使用的 provider」、更新成功统计，并在实际使用的
+    /// provider 与请求开始时不同时触发一次故障转移切换。
+    ///
+    /// 主路径与各整流器重试路径的成功收尾完全一致，集中在这里，避免每条成功出口
+    /// 各自维护一份副本。
+    async fn finalize_success(
+        &self,
+        provider: &Provider,
+        app_type_str: &str,
+        used_half_open_permit: bool,
+        success: AttemptSuccess,
+    ) -> ForwardResult {
+        // 成功：普通闭合熔断状态异步记录，避免阻塞流式首包返回；
+        // HalfOpen 探测仍同步等待，保证 permit 与熔断状态及时释放。
+        self.record_success_result(&provider.id, app_type_str, used_half_open_permit)
+            .await;
+
+        // 更新当前应用类型使用的 provider
+        {
+            let mut current_providers = self.current_providers.write().await;
+            current_providers.insert(
+                app_type_str.to_string(),
+                (provider.id.clone(), provider.name.clone()),
+            );
+        }
+
+        // 更新成功统计
+        {
+            let mut status = self.status.write().await;
+            status.success_requests += 1;
+            status.last_error = None;
+            let should_switch = self.current_provider_id_at_start.as_str() != provider.id.as_str();
+            if should_switch {
+                status.failover_count += 1;
+
+                // 异步触发供应商切换，更新 UI/托盘，并把“当前供应商”同步为实际使用的 provider
+                let fm = self.failover_manager.clone();
+                let ah = self.app_handle.clone();
+                let pid = provider.id.clone();
+                let pname = provider.name.clone();
+                let at = app_type_str.to_string();
+
+                tokio::spawn(async move {
+                    let _ = fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
+                });
+            }
+            // 重新计算成功率
+            if status.total_requests > 0 {
+                status.success_rate =
+                    (status.success_requests as f32 / status.total_requests as f32) * 100.0;
+            }
+        }
+
+        ForwardResult {
+            response: success.response,
+            provider: provider.clone(),
+            claude_api_format: success.claude_api_format,
+            outbound_model: success.outbound_model,
+            connection_guard: None,
+        }
+    }
+
+    /// 客户端层错误的统一收尾（不污染 provider 健康度）
+    ///
+    /// 用于「换哪家 provider 都修不好」的错误：仅释放可能占用的 HalfOpen 探测
+    /// 名额并记账失败请求，不调用 `record_result`，因此熔断器与 DB 健康度不受影响
+    /// （与 `release_permit_neutral` 同语义）。
+    async fn finalize_neutral_failure(
+        &self,
+        error: ProxyError,
+        provider: &Provider,
+        app_type_str: &str,
+        used_half_open_permit: bool,
+    ) -> ForwardError {
+        self.router
+            .release_permit_neutral(&provider.id, app_type_str, used_half_open_permit)
+            .await;
+        {
+            let mut status = self.status.write().await;
+            status.failed_requests += 1;
+            status.last_error = Some(error.to_string());
+            if status.total_requests > 0 {
+                status.success_rate =
+                    (status.success_requests as f32 / status.total_requests as f32) * 100.0;
+            }
+        }
+        ForwardError {
+            error,
+            provider: Some(provider.clone()),
+        }
     }
 
     /// 转发请求（带故障转移）
@@ -440,41 +575,55 @@ impl RequestForwarder {
 
         // 单 Provider 场景下跳过熔断器检查（故障转移关闭时）
         let bypass_circuit_breaker = providers.len() == 1;
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            app_type,
+            RouteAttemptLimits {
+                max_model_attempts_per_provider: DEFAULT_MAX_MODEL_ATTEMPTS_PER_PROVIDER,
+                max_provider_attempts: self.max_attempts,
+                max_model_fallback_attempts_total: DEFAULT_MAX_MODEL_FALLBACK_ATTEMPTS_TOTAL,
+            },
+        );
+        // 一个 Provider 的 primary + model fallback 链共享同一 HalfOpen permit。
+        let mut provider_permit: Option<(usize, bool)> = None;
 
-        // 依次尝试每个供应商
-        for provider in providers.iter() {
-            // 整流器重试标记：每个 provider 独立持有，避免标记跨 provider 短路故障转移
-            // —— 首家 provider 整流后被 5xx/timeout 击落时，下家仍能用整流后的请求体走整流流程
+        while let Some(attempt) = planner.next_attempt() {
+            let provider = &providers[attempt.provider_index];
+            // 整流器重试标记属于单个 RouteAttempt；每个候选模型都有一次修复机会。
             let mut rectifier_retried = false;
             let mut budget_rectifier_retried = false;
             let mut media_rectifier_retried = false;
 
-            // 上限检查：尊重用户在 AppProxyConfig.max_retries 上配置的「重试次数」。
-            // 放在熔断器 allow 检查之前，避免在已经超限时还占用 HalfOpen 探测名额。
-            if attempted_providers >= self.max_attempts {
-                log::warn!(
-                    "[{app_type_str}] 已达最大尝试次数上限 ({}/{}), 停止故障转移",
-                    attempted_providers,
-                    self.max_attempts
-                );
-                break;
-            }
-
-            // 发起请求前先获取熔断器放行许可（HalfOpen 会占用探测名额）
-            // 单 Provider 场景下跳过此检查，避免熔断器阻塞所有请求
-            let (allowed, used_half_open_permit) = if bypass_circuit_breaker {
-                (true, false)
+            let used_half_open_permit = if attempt.kind == AttemptKind::ModelFallback {
+                provider_permit
+                    .filter(|(index, _)| *index == attempt.provider_index)
+                    .map(|(_, used)| used)
+                    .unwrap_or(false)
             } else {
-                let permit = self
-                    .router
-                    .allow_provider_request(&provider.id, app_type_str)
-                    .await;
-                (permit.allowed, permit.used_half_open_permit)
+                if let Some((previous_index, used)) = provider_permit.take() {
+                    if previous_index != attempt.provider_index {
+                        let previous = &providers[previous_index];
+                        self.router
+                            .release_permit_neutral(&previous.id, app_type_str, used)
+                            .await;
+                    }
+                }
+                let permit = if bypass_circuit_breaker {
+                    (true, false)
+                } else {
+                    let permit = self
+                        .router
+                        .allow_provider_request(&provider.id, app_type_str)
+                        .await;
+                    (permit.allowed, permit.used_half_open_permit)
+                };
+                if !permit.0 {
+                    planner.discard_current_attempt();
+                    continue;
+                }
+                provider_permit = Some((attempt.provider_index, permit.1));
+                permit.1
             };
-
-            if !allowed {
-                continue;
-            }
 
             // PRE-SEND 优化器：每个 provider 独立决定是否优化
             // clone body 以避免 Bedrock 优化字段泄漏到非 Bedrock provider（failover 场景）
@@ -492,7 +641,10 @@ impl RequestForwarder {
                     body.clone()
                 };
 
-            attempted_providers += 1;
+            // 真正发出 Provider 的 primary attempt 才占用 provider 尝试额度；模型 fallback 不计。
+            if attempt.kind != AttemptKind::ModelFallback {
+                attempted_providers += 1;
+            }
 
             // 更新状态中的当前 Provider 信息（per-attempt 维度的标识）
             //
@@ -516,62 +668,19 @@ impl RequestForwarder {
                     &headers,
                     &extensions,
                     adapter.as_ref(),
+                    attempt.model_override.as_deref(),
                 )
                 .await
             {
-                Ok((response, claude_api_format, outbound_model)) => {
-                    // 成功：普通闭合熔断状态异步记录，避免阻塞流式首包返回；
-                    // HalfOpen 探测仍同步等待，保证 permit 与熔断状态及时释放。
-                    self.record_success_result(&provider.id, app_type_str, used_half_open_permit)
-                        .await;
-
-                    // 更新当前应用类型使用的 provider
-                    {
-                        let mut current_providers = self.current_providers.write().await;
-                        current_providers.insert(
-                            app_type_str.to_string(),
-                            (provider.id.clone(), provider.name.clone()),
-                        );
-                    }
-
-                    // 更新成功统计
-                    {
-                        let mut status = self.status.write().await;
-                        status.success_requests += 1;
-                        status.last_error = None;
-                        let should_switch =
-                            self.current_provider_id_at_start.as_str() != provider.id.as_str();
-                        if should_switch {
-                            status.failover_count += 1;
-
-                            // 异步触发供应商切换，更新 UI/托盘，并把“当前供应商”同步为实际使用的 provider
-                            let fm = self.failover_manager.clone();
-                            let ah = self.app_handle.clone();
-                            let pid = provider.id.clone();
-                            let pname = provider.name.clone();
-                            let at = app_type_str.to_string();
-
-                            tokio::spawn(async move {
-                                let _ = fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
-                            });
-                        }
-                        // 重新计算成功率
-                        if status.total_requests > 0 {
-                            status.success_rate = (status.success_requests as f32
-                                / status.total_requests as f32)
-                                * 100.0;
-                        }
-                    }
-
-                    return Ok(ForwardResult {
-                        response,
-                        provider: provider.clone(),
-                        claude_api_format,
-                        outbound_model,
-                        connection_guard: None,
-                    });
+                Ok(success) => {
+                    return Ok(self
+                        .finalize_success(provider, app_type_str, used_half_open_permit, success)
+                        .await);
                 }
-                Err(e) => {
+                Err(AttemptFailure {
+                    error: e,
+                    outbound_model,
+                }) => {
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
                     let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
                     let is_anthropic_provider = matches!(
@@ -615,82 +724,59 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    attempt.model_override.as_deref(),
                                 )
                                 .await
                             {
-                                Ok((response, claude_api_format, outbound_model)) => {
+                                Ok(success) => {
                                     log::info!(
                                         "[{app_type_str}] [Media] Unsupported-image retry succeeded"
                                     );
-                                    self.record_success_result(
-                                        &provider.id,
-                                        app_type_str,
-                                        used_half_open_permit,
-                                    )
-                                    .await;
-
-                                    {
-                                        let mut current_providers =
-                                            self.current_providers.write().await;
-                                        current_providers.insert(
-                                            app_type_str.to_string(),
-                                            (provider.id.clone(), provider.name.clone()),
-                                        );
-                                    }
-
-                                    {
-                                        let mut status = self.status.write().await;
-                                        status.success_requests += 1;
-                                        status.last_error = None;
-                                        let should_switch =
-                                            self.current_provider_id_at_start.as_str()
-                                                != provider.id.as_str();
-                                        if should_switch {
-                                            status.failover_count += 1;
-                                            let fm = self.failover_manager.clone();
-                                            let ah = self.app_handle.clone();
-                                            let pid = provider.id.clone();
-                                            let pname = provider.name.clone();
-                                            let at = app_type_str.to_string();
-
-                                            tokio::spawn(async move {
-                                                let _ = fm
-                                                    .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                    .await;
-                                            });
-                                        }
-                                        if status.total_requests > 0 {
-                                            status.success_rate = (status.success_requests as f32
-                                                / status.total_requests as f32)
-                                                * 100.0;
-                                        }
-                                    }
-
-                                    return Ok(ForwardResult {
-                                        response,
-                                        provider: provider.clone(),
-                                        claude_api_format,
-                                        outbound_model,
-                                        connection_guard: None,
-                                    });
+                                    return Ok(self
+                                        .finalize_success(
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            success,
+                                        )
+                                        .await);
                                 }
-                                Err(retry_err) => {
+                                Err(AttemptFailure {
+                                    error: retry_err,
+                                    outbound_model: retry_outbound_model,
+                                }) => {
                                     log::warn!(
                                         "[{app_type_str}] [Media] Unsupported-image retry still failed: {retry_err}"
                                     );
-                                    if let Some(err) = self
+                                    match self
                                         .handle_rectifier_retry_failure(
                                             retry_err,
                                             provider,
                                             app_type_str,
                                             used_half_open_permit,
                                             "media 降级",
+                                            retry_outbound_model,
                                             &mut last_error,
                                             &mut last_provider,
                                         )
                                         .await
                                     {
-                                        return Err(err);
+                                        RectifierFailureOutcome::Return(err) => return Err(*err),
+                                        RectifierFailureOutcome::Provider => {
+                                            planner.record_failure(FailureScope::Provider, None);
+                                            provider_permit = None;
+                                        }
+                                        RectifierFailureOutcome::Model {
+                                            error,
+                                            outbound_model,
+                                        } => {
+                                            last_error = Some(error);
+                                            last_provider = Some(provider.clone());
+                                            planner.record_failure(
+                                                FailureScope::Model,
+                                                outbound_model.as_deref(),
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -708,25 +794,14 @@ impl RequestForwarder {
                             if rectifier_retried {
                                 log::warn!("[{app_type_str}] [RECT-005] 整流器已触发过，不再重试");
                                 // 释放 HalfOpen permit（不记录熔断器，这是客户端兼容性问题）
-                                self.router
-                                    .release_permit_neutral(
-                                        &provider.id,
+                                return Err(self
+                                    .finalize_neutral_failure(
+                                        e,
+                                        provider,
                                         app_type_str,
                                         used_half_open_permit,
                                     )
-                                    .await;
-                                let mut status = self.status.write().await;
-                                status.failed_requests += 1;
-                                status.last_error = Some(e.to_string());
-                                if status.total_requests > 0 {
-                                    status.success_rate = (status.success_requests as f32
-                                        / status.total_requests as f32)
-                                        * 100.0;
-                                }
-                                return Err(ForwardError {
-                                    error: e,
-                                    provider: Some(provider.clone()),
-                                });
+                                    .await);
                             }
 
                             // 首次触发：整流请求体
@@ -761,85 +836,60 @@ impl RequestForwarder {
                                         &headers,
                                         &extensions,
                                         adapter.as_ref(),
+                                        attempt.model_override.as_deref(),
                                     )
                                     .await
                                 {
-                                    Ok((response, claude_api_format, outbound_model)) => {
+                                    Ok(success) => {
                                         log::info!("[{app_type_str}] [RECT-002] 整流重试成功");
-                                        self.record_success_result(
-                                            &provider.id,
-                                            app_type_str,
-                                            used_half_open_permit,
-                                        )
-                                        .await;
-
-                                        // 更新当前应用类型使用的 provider
-                                        {
-                                            let mut current_providers =
-                                                self.current_providers.write().await;
-                                            current_providers.insert(
-                                                app_type_str.to_string(),
-                                                (provider.id.clone(), provider.name.clone()),
-                                            );
-                                        }
-
-                                        // 更新成功统计
-                                        {
-                                            let mut status = self.status.write().await;
-                                            status.success_requests += 1;
-                                            status.last_error = None;
-                                            let should_switch =
-                                                self.current_provider_id_at_start.as_str()
-                                                    != provider.id.as_str();
-                                            if should_switch {
-                                                status.failover_count += 1;
-
-                                                // 异步触发供应商切换，更新 UI/托盘
-                                                let fm = self.failover_manager.clone();
-                                                let ah = self.app_handle.clone();
-                                                let pid = provider.id.clone();
-                                                let pname = provider.name.clone();
-                                                let at = app_type_str.to_string();
-
-                                                tokio::spawn(async move {
-                                                    let _ = fm
-                                                        .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                        .await;
-                                                });
-                                            }
-                                            if status.total_requests > 0 {
-                                                status.success_rate = (status.success_requests
-                                                    as f32
-                                                    / status.total_requests as f32)
-                                                    * 100.0;
-                                            }
-                                        }
-
-                                        return Ok(ForwardResult {
-                                            response,
-                                            provider: provider.clone(),
-                                            claude_api_format,
-                                            outbound_model,
-                                            connection_guard: None,
-                                        });
+                                        return Ok(self
+                                            .finalize_success(
+                                                provider,
+                                                app_type_str,
+                                                used_half_open_permit,
+                                                success,
+                                            )
+                                            .await);
                                     }
-                                    Err(retry_err) => {
+                                    Err(AttemptFailure {
+                                        error: retry_err,
+                                        outbound_model: retry_outbound_model,
+                                    }) => {
                                         log::warn!(
                                             "[{app_type_str}] [RECT-003] 整流重试仍失败: {retry_err}"
                                         );
-                                        if let Some(err) = self
+                                        match self
                                             .handle_rectifier_retry_failure(
                                                 retry_err,
                                                 provider,
                                                 app_type_str,
                                                 used_half_open_permit,
                                                 "整流",
+                                                retry_outbound_model,
                                                 &mut last_error,
                                                 &mut last_provider,
                                             )
                                             .await
                                         {
-                                            return Err(err);
+                                            RectifierFailureOutcome::Return(err) => {
+                                                return Err(*err)
+                                            }
+                                            RectifierFailureOutcome::Provider => {
+                                                planner
+                                                    .record_failure(FailureScope::Provider, None);
+                                                provider_permit = None;
+                                            }
+                                            RectifierFailureOutcome::Model {
+                                                error,
+                                                outbound_model,
+                                            } => {
+                                                last_error = Some(error);
+                                                last_provider = Some(provider.clone());
+                                                planner.record_failure(
+                                                    FailureScope::Model,
+                                                    outbound_model.as_deref(),
+                                                );
+                                            }
                                         }
                                         continue;
                                     }
@@ -860,25 +910,14 @@ impl RequestForwarder {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-013] budget 整流器已触发过，不再重试"
                                 );
-                                self.router
-                                    .release_permit_neutral(
-                                        &provider.id,
+                                return Err(self
+                                    .finalize_neutral_failure(
+                                        e,
+                                        provider,
                                         app_type_str,
                                         used_half_open_permit,
                                     )
-                                    .await;
-                                let mut status = self.status.write().await;
-                                status.failed_requests += 1;
-                                status.last_error = Some(e.to_string());
-                                if status.total_requests > 0 {
-                                    status.success_rate = (status.success_requests as f32
-                                        / status.total_requests as f32)
-                                        * 100.0;
-                                }
-                                return Err(ForwardError {
-                                    error: e,
-                                    provider: Some(provider.clone()),
-                                });
+                                    .await);
                             }
 
                             let budget_rectified = rectify_thinking_budget(&mut provider_body);
@@ -886,25 +925,14 @@ impl RequestForwarder {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-014] budget 整流器触发但无可整流内容，不做无意义重试"
                                 );
-                                self.router
-                                    .release_permit_neutral(
-                                        &provider.id,
+                                return Err(self
+                                    .finalize_neutral_failure(
+                                        e,
+                                        provider,
                                         app_type_str,
                                         used_half_open_permit,
                                     )
-                                    .await;
-                                let mut status = self.status.write().await;
-                                status.failed_requests += 1;
-                                status.last_error = Some(e.to_string());
-                                if status.total_requests > 0 {
-                                    status.success_rate = (status.success_requests as f32
-                                        / status.total_requests as f32)
-                                        * 100.0;
-                                }
-                                return Err(ForwardError {
-                                    error: e,
-                                    provider: Some(provider.clone()),
-                                });
+                                    .await);
                             }
 
                             log::info!(
@@ -927,79 +955,57 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    attempt.model_override.as_deref(),
                                 )
                                 .await
                             {
-                                Ok((response, claude_api_format, outbound_model)) => {
+                                Ok(success) => {
                                     log::info!("[{app_type_str}] [RECT-011] budget 整流重试成功");
-                                    self.record_success_result(
-                                        &provider.id,
-                                        app_type_str,
-                                        used_half_open_permit,
-                                    )
-                                    .await;
-
-                                    {
-                                        let mut current_providers =
-                                            self.current_providers.write().await;
-                                        current_providers.insert(
-                                            app_type_str.to_string(),
-                                            (provider.id.clone(), provider.name.clone()),
-                                        );
-                                    }
-
-                                    {
-                                        let mut status = self.status.write().await;
-                                        status.success_requests += 1;
-                                        status.last_error = None;
-                                        let should_switch =
-                                            self.current_provider_id_at_start.as_str()
-                                                != provider.id.as_str();
-                                        if should_switch {
-                                            status.failover_count += 1;
-                                            let fm = self.failover_manager.clone();
-                                            let ah = self.app_handle.clone();
-                                            let pid = provider.id.clone();
-                                            let pname = provider.name.clone();
-                                            let at = app_type_str.to_string();
-                                            tokio::spawn(async move {
-                                                let _ = fm
-                                                    .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                    .await;
-                                            });
-                                        }
-                                        if status.total_requests > 0 {
-                                            status.success_rate = (status.success_requests as f32
-                                                / status.total_requests as f32)
-                                                * 100.0;
-                                        }
-                                    }
-
-                                    return Ok(ForwardResult {
-                                        response,
-                                        provider: provider.clone(),
-                                        claude_api_format,
-                                        outbound_model,
-                                        connection_guard: None,
-                                    });
+                                    return Ok(self
+                                        .finalize_success(
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            success,
+                                        )
+                                        .await);
                                 }
-                                Err(retry_err) => {
+                                Err(AttemptFailure {
+                                    error: retry_err,
+                                    outbound_model: retry_outbound_model,
+                                }) => {
                                     log::warn!(
                                         "[{app_type_str}] [RECT-012] budget 整流重试仍失败: {retry_err}"
                                     );
-                                    if let Some(err) = self
+                                    match self
                                         .handle_rectifier_retry_failure(
                                             retry_err,
                                             provider,
                                             app_type_str,
                                             used_half_open_permit,
                                             "budget 整流",
+                                            retry_outbound_model,
                                             &mut last_error,
                                             &mut last_provider,
                                         )
                                         .await
                                     {
-                                        return Err(err);
+                                        RectifierFailureOutcome::Return(err) => return Err(*err),
+                                        RectifierFailureOutcome::Provider => {
+                                            planner.record_failure(FailureScope::Provider, None);
+                                            provider_permit = None;
+                                        }
+                                        RectifierFailureOutcome::Model {
+                                            error,
+                                            outbound_model,
+                                        } => {
+                                            last_error = Some(error);
+                                            last_provider = Some(provider.clone());
+                                            planner.record_failure(
+                                                FailureScope::Model,
+                                                outbound_model.as_deref(),
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -1008,34 +1014,42 @@ impl RequestForwarder {
                     }
 
                     if signature_rectifier_non_retryable_client_error {
-                        self.router
-                            .release_permit_neutral(
-                                &provider.id,
+                        return Err(self
+                            .finalize_neutral_failure(
+                                e,
+                                provider,
                                 app_type_str,
                                 used_half_open_permit,
                             )
-                            .await;
-                        let mut status = self.status.write().await;
-                        status.failed_requests += 1;
-                        status.last_error = Some(e.to_string());
-                        if status.total_requests > 0 {
-                            status.success_rate = (status.success_requests as f32
-                                / status.total_requests as f32)
-                                * 100.0;
-                        }
-                        return Err(ForwardError {
-                            error: e,
-                            provider: Some(provider.clone()),
-                        });
+                            .await);
                     }
 
-                    // 先分类错误，决定是否计入 provider 健康度
-                    // —— NonRetryable / ClientAbort 是客户端层错误，无论换哪家 provider 都会被拒绝，
-                    //    不应污染熔断器和数据库健康度（与 release_permit_neutral 同语义）。
-                    let category = self.categorize_proxy_error(&e, provider);
+                    // 先用既有分类保持原语义；只有明确模型错误才升级为模型级重试。
+                    let scope = self.classify_failure_scope(&e, provider);
 
-                    match category {
-                        ErrorCategory::Retryable => {
+                    match scope {
+                        FailureScope::Model => {
+                            last_error = Some(e);
+                            last_provider = Some(provider.clone());
+                            let has_model_fallback = if attempt.kind == AttemptKind::ModelFallback {
+                                true
+                            } else {
+                                planner.can_fallback_model(outbound_model.as_deref())
+                            };
+                            planner.record_failure(FailureScope::Model, outbound_model.as_deref());
+                            if !has_model_fallback {
+                                self.router
+                                    .release_permit_neutral(
+                                        &provider.id,
+                                        app_type_str,
+                                        used_half_open_permit,
+                                    )
+                                    .await;
+                                provider_permit = None;
+                            }
+                            continue;
+                        }
+                        FailureScope::Provider => {
                             // 可重试：真正的 provider 故障 → 记录失败并更新熔断器/DB 健康度
                             let _ = self
                                 .router
@@ -1064,36 +1078,33 @@ impl RequestForwarder {
 
                             last_error = Some(e);
                             last_provider = Some(provider.clone());
+                            planner
+                                .record_failure(FailureScope::Provider, outbound_model.as_deref());
+                            provider_permit = None;
                             // 继续尝试下一个供应商
                             continue;
                         }
-                        ErrorCategory::NonRetryable | ErrorCategory::ClientAbort => {
+                        FailureScope::Request | FailureScope::ClientAbort => {
                             // 不可重试：客户端层错误或客户端断连 → 不污染健康度，仅释放 HalfOpen permit
-                            self.router
-                                .release_permit_neutral(
-                                    &provider.id,
+                            return Err(self
+                                .finalize_neutral_failure(
+                                    e,
+                                    provider,
                                     app_type_str,
                                     used_half_open_permit,
                                 )
-                                .await;
-                            {
-                                let mut status = self.status.write().await;
-                                status.failed_requests += 1;
-                                status.last_error = Some(e.to_string());
-                                if status.total_requests > 0 {
-                                    status.success_rate = (status.success_requests as f32
-                                        / status.total_requests as f32)
-                                        * 100.0;
-                                }
-                            }
-                            return Err(ForwardError {
-                                error: e,
-                                provider: Some(provider.clone()),
-                            });
+                                .await);
                         }
                     }
                 }
             }
+        }
+
+        if let Some((provider_index, used)) = provider_permit.take() {
+            let provider = &providers[provider_index];
+            self.router
+                .release_permit_neutral(&provider.id, app_type_str, used)
+                .await;
         }
 
         if attempted_providers == 0 {
@@ -1138,8 +1149,8 @@ impl RequestForwarder {
 
     /// 转发单个请求（使用适配器）
     ///
-    /// 成功时返回 `(response, claude_api_format, outbound_model)`，其中
-    /// `outbound_model` 是最终发往上游的模型名（所有映射/改写之后）。
+    /// 无论成功还是失败，都带回本次实际发往上游的模型名（所有映射/改写之后）。
+    /// 失败时该值为 `None` 说明请求在模型解析之前就失败了。
     #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
@@ -1151,7 +1162,53 @@ impl RequestForwarder {
         headers: &axum::http::HeaderMap,
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
-    ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
+        model_override: Option<&str>,
+    ) -> Result<AttemptSuccess, AttemptFailure> {
+        // 出站模型名在 forward_inner 内部才能定稿（要等模型映射 / [1m] 剥离 /
+        // Copilot 归一化 / 格式转换全部走完）。用 slot 承接，使失败路径也能把它
+        // 带回调用方 —— `?` 提前返回的错误同样能保留已解析出的值。
+        let mut outbound_model = None;
+        match self
+            .forward_inner(
+                app_type,
+                method,
+                provider,
+                endpoint,
+                body,
+                headers,
+                extensions,
+                adapter,
+                model_override,
+                &mut outbound_model,
+            )
+            .await
+        {
+            Ok((response, claude_api_format)) => Ok(AttemptSuccess {
+                response,
+                claude_api_format,
+                outbound_model,
+            }),
+            Err(error) => Err(AttemptFailure {
+                error,
+                outbound_model,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_inner(
+        &self,
+        app_type: &AppType,
+        method: &http::Method,
+        provider: &Provider,
+        endpoint: &str,
+        body: &Value,
+        headers: &axum::http::HeaderMap,
+        extensions: &Extensions,
+        adapter: &dyn ProviderAdapter,
+        model_override: Option<&str>,
+        outbound_model: &mut Option<String>,
+    ) -> Result<(ProxyResponse, Option<String>), ProxyError> {
         // 使用适配器提取 base_url
         let mut base_url = adapter.extract_base_url(provider)?;
 
@@ -1228,6 +1285,15 @@ impl RequestForwarder {
             // final anthropic_body.
             mapped_body =
                 super::model_mapper::strip_one_m_suffix_for_upstream_from_body(mapped_body);
+        }
+
+        // 模型降级覆盖必须发生在所有 Provider 前置映射之后，让下游 reasoning / wire
+        // transform 看到本次真正要发送的模型。Gemini 尚不支持该能力（planner 会拒绝）。
+        if let Some(model) = model_override
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            mapped_body["model"] = Value::String(model.to_string());
         }
 
         // --- Copilot 优化器：分类 + 请求体优化（在格式转换之前执行） ---
@@ -1447,7 +1513,7 @@ impl RequestForwarder {
         // 记录映射后的出站模型名（此时 mapped_body 已完成接管映射 / [1m] 剥离 /
         // Copilot 归一化）。格式转换后若 body 仍带 model 字段会在下方刷新覆盖；
         // gemini_native 等模型在 URL 中的格式则保留此处的转换前真值。
-        let mut outbound_model = mapped_body
+        *outbound_model = mapped_body
             .get("model")
             .and_then(|m| m.as_str())
             .filter(|m| !m.is_empty())
@@ -1624,13 +1690,31 @@ impl RequestForwarder {
                 }
             }
         }
+        // 某些 Codex transform 会在 catalog 未命中时恢复 provider 默认模型。
+        // 降级 override 是本次 RouteAttempt 的最终路由决定，transform 后必须再次确认。
+        if let Some(model) = model_override
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            let (wire_model, one_m) = model_override_for_wire(model, codex_responses_to_anthropic);
+            codex_anthropic_one_m = one_m;
+            let current = filtered_body.get("model").and_then(Value::as_str);
+            if current != Some(wire_model) {
+                log::warn!(
+                    "[ModelFallback] transform rewrote model; restoring override: {:?} -> {}",
+                    current,
+                    wire_model
+                );
+                filtered_body["model"] = Value::String(wire_model.to_string());
+            }
+        }
         // 出站 body 定稿后刷新真值（覆盖 Codex chat 上游模型覆写、转换层模型改写）
         if let Some(m) = filtered_body
             .get("model")
             .and_then(|m| m.as_str())
             .filter(|m| !m.is_empty())
         {
-            outbound_model = Some(m.to_string());
+            *outbound_model = Some(m.to_string());
         }
         log_prompt_cache_trace(
             app_type,
@@ -2327,6 +2411,11 @@ impl RequestForwarder {
                 response = self
                     .validate_codex_anthropic_success_response(response)
                     .await?;
+            } else if request_is_streaming
+                && (codex_responses_to_anthropic
+                    || matches!(resolved_claude_api_format.as_deref(), Some("anthropic")))
+            {
+                response = self.validate_anthropic_stream_start(response).await?;
             } else if matches!(
                 resolved_claude_api_format.as_deref(),
                 Some("openai_responses")
@@ -2343,7 +2432,7 @@ impl RequestForwarder {
                     response = self.validate_responses_stream_start(response).await?;
                 }
             }
-            Ok((response, resolved_claude_api_format, outbound_model))
+            Ok((response, resolved_claude_api_format))
         } else {
             let status_code = status.as_u16();
             // 错误响应同样可能被上游压缩（content-encoding）。reqwest 未启用任何
@@ -2545,6 +2634,63 @@ impl RequestForwarder {
         }
     }
 
+    async fn validate_anthropic_stream_start(
+        &self,
+        response: ProxyResponse,
+    ) -> Result<ProxyResponse, ProxyError> {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let timeout = self.streaming_first_byte_timeout;
+        if timeout.is_zero() {
+            return Ok(response);
+        }
+        let mut stream = Box::pin(response.bytes_stream());
+        let mut replay_chunks = Vec::new();
+        let mut buffer = String::new();
+        let mut remainder = Vec::new();
+
+        loop {
+            let next = tokio::time::timeout(timeout, stream.next())
+                .await
+                .map_err(|_| {
+                    ProxyError::Timeout("Anthropic stream semantic start timeout".into())
+                })?;
+            let Some(chunk) = next else {
+                return Err(ProxyError::ForwardFailed(
+                    "Anthropic stream ended before semantic output".into(),
+                ));
+            };
+            let chunk = chunk.map_err(|error| ProxyError::ForwardFailed(error.to_string()))?;
+            crate::proxy::sse::append_utf8_safe(&mut buffer, &mut remainder, &chunk);
+            replay_chunks.push(chunk);
+
+            while let Some(block) = crate::proxy::sse::take_sse_block(&mut buffer) {
+                let lower = block.to_ascii_lowercase();
+                let json_error = block.lines().any(|line| {
+                    crate::proxy::sse::strip_sse_field(line, "data")
+                        .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                        .is_some_and(|value| {
+                            value.get("type").and_then(Value::as_str) == Some("error")
+                        })
+                });
+                if lower.contains("event: error") || json_error {
+                    return Err(ProxyError::ForwardFailed(format!(
+                        "Anthropic stream returned an error before output: {block}"
+                    )));
+                }
+                if lower.contains("message_start")
+                    || lower.contains("content_block_start")
+                    || lower.contains("content_block_delta")
+                    || lower.contains("message_stop")
+                {
+                    let replay =
+                        futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                    return Ok(ProxyResponse::streamed(status, headers, replay));
+                }
+            }
+        }
+    }
+
     async fn prime_streaming_response(
         &self,
         response: ProxyResponse,
@@ -2681,6 +2827,32 @@ impl RequestForwarder {
                     "[Copilot] Failed to resolve model vendor for {model_id}, fallback to chat/completions: {err}"
                 );
                 false
+            }
+        }
+    }
+
+    fn classify_failure_scope(&self, error: &ProxyError, provider: &Provider) -> FailureScope {
+        let category = self.categorize_proxy_error(error, provider);
+        // 强制不可故障转移的认证路由优先级最高，模型证据不得绕过它。
+        if super::providers::is_codex_official_provider(provider) {
+            return FailureScope::Request;
+        }
+        let model_scoped = super::model_fallback::is_model_scoped_error(error);
+        match category {
+            ErrorCategory::ClientAbort => FailureScope::ClientAbort,
+            ErrorCategory::NonRetryable => {
+                if model_scoped {
+                    FailureScope::Model
+                } else {
+                    FailureScope::Request
+                }
+            }
+            ErrorCategory::Retryable => {
+                if model_scoped {
+                    FailureScope::Model
+                } else {
+                    FailureScope::Provider
+                }
             }
         }
     }
@@ -4064,6 +4236,109 @@ mod tests {
         };
 
         assert!(matches!(err, ProxyError::ForwardFailed(_)));
+    }
+
+    /// 单测进程里同时链入了 ring 与 aws-lc-rs 两个 rustls provider，构造 HTTPS
+    /// connector 时无法自动选择。显式指定 ring（hyper-rustls 已启用该 feature）。
+    fn ensure_crypto_provider() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
+    /// 指向必然连接失败的端口，让请求在模型解析之后、拿到上游响应之前失败。
+    async fn failed_attempt_for(
+        settings_config: Value,
+        request_model: &str,
+        model_override: Option<&str>,
+    ) -> AttemptFailure {
+        ensure_crypto_provider();
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+        let mut provider = test_provider_with_type(None);
+        provider.settings_config = settings_config;
+        let adapter = get_adapter(&AppType::Claude).expect("claude adapter");
+
+        match forwarder
+            .forward(
+                &AppType::Claude,
+                &http::Method::POST,
+                &provider,
+                "/v1/messages",
+                &json!({ "model": request_model, "messages": [] }),
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                model_override,
+            )
+            .await
+        {
+            Ok(_) => panic!("请求不应成功"),
+            Err(failure) => failure,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_carries_resolved_outbound_model() {
+        let failure = failed_attempt_for(
+            json!({ "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:1" } }),
+            "claude-sonnet-4-5",
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            failure.outbound_model.as_deref(),
+            Some("claude-sonnet-4-5"),
+            "失败路径必须带回本次实际发往上游的模型名"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_carries_mapped_model_not_client_alias() {
+        // 带回的必须是映射后的出站模型，而不是客户端发来的别名 —— 模型级重试要用
+        // 它去匹配候选链，匹配错了会路由到不存在的模型。
+        let failure = failed_attempt_for(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5.6-sol"
+                }
+            }),
+            "claude-sonnet-4-5",
+            None,
+        )
+        .await;
+
+        assert_eq!(failure.outbound_model.as_deref(), Some("gpt-5.6-sol"));
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_carries_model_override() {
+        let failure = failed_attempt_for(
+            json!({ "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:1" } }),
+            "claude-sonnet-4-5",
+            Some("glm-5.2"),
+        )
+        .await;
+
+        assert_eq!(failure.outbound_model.as_deref(), Some("glm-5.2"));
+    }
+
+    #[tokio::test]
+    async fn failure_before_model_resolution_carries_no_outbound_model() {
+        // 缺 base_url：请求在模型解析之前就失败了，此时没有「发出去的模型」可言。
+        let failure = failed_attempt_for(json!({}), "claude-sonnet-4-5", None).await;
+
+        assert!(matches!(failure.error, ProxyError::ConfigError(_)));
+        assert_eq!(failure.outbound_model, None);
+    }
+
+    #[test]
+    fn codex_anthropic_model_override_preserves_one_m_wire_semantics() {
+        assert_eq!(model_override_for_wire("foo[1m]", true), ("foo", true));
+        assert_eq!(model_override_for_wire("foo", true), ("foo", false));
+        assert_eq!(model_override_for_wire("foo[1m]", false), ("foo", false));
     }
 
     #[test]

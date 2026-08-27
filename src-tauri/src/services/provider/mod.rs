@@ -1466,6 +1466,26 @@ GEMINI_TIMEOUT_MS=30000
     }
 
     #[test]
+    fn validate_provider_settings_rejects_invalid_model_fallback_policy() {
+        let mut provider =
+            Provider::with_id("claude".into(), "Claude".into(), json!({ "env": {} }), None);
+        provider.meta = Some(ProviderMeta {
+            model_fallback: Some(crate::provider::ModelFallbackPolicy {
+                enabled: true,
+                chains: vec![crate::provider::ModelFallbackChain {
+                    primary_model: "gpt-5.6-sol".to_string(),
+                    fallback_models: Vec::new(),
+                }],
+            }),
+            ..ProviderMeta::default()
+        });
+
+        let err = ProviderService::validate_provider_settings(&AppType::Claude, &provider)
+            .expect_err("enabled policy without fallback must be rejected before save");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+    }
+
+    #[test]
     fn validate_provider_settings_rejects_negative_cost_multiplier() {
         let mut provider = Provider::with_id(
             "claude".into(),
@@ -6336,6 +6356,9 @@ impl ProviderService {
             }
             if let Some(source) = meta.pricing_model_source.as_deref() {
                 validate_pricing_source(source)?;
+            }
+            if let Some(model_fallback) = &meta.model_fallback {
+                model_fallback.validate()?;
             }
             if let Some(usage_script) = &meta.usage_script {
                 validate_usage_script(usage_script)?;

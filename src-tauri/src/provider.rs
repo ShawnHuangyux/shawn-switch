@@ -2,7 +2,7 @@ use http::header::{HeaderValue, InvalidHeaderValue};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // SSOT 模式：不再写供应商副本文件
 
@@ -414,6 +414,98 @@ pub struct CodexChatReasoningConfig {
     pub effort_levels: Option<Vec<String>>,
 }
 
+/// 单个模型降级链：primary 失败后按顺序尝试 fallbacks。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFallbackChain {
+    /// 匹配键：该 Provider 的最终出站模型名（所有映射/改写之后），精确匹配。
+    pub primary_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
+}
+
+/// Provider 级模型降级策略，只存在 CC Switch 内部元数据中，不写入 live 配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFallbackPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<ModelFallbackChain>,
+}
+
+impl ModelFallbackPolicy {
+    const MAX_CHAINS: usize = 10;
+    const MAX_MODELS_PER_CHAIN: usize = 5;
+
+    /// 保存前校验模型链。比较使用 trim 后的原文，保留大小写敏感语义。
+    pub fn validate(&self) -> Result<(), crate::error::AppError> {
+        use crate::error::AppError;
+
+        if self.chains.len() > Self::MAX_CHAINS {
+            return Err(AppError::InvalidInput(format!(
+                "模型降级链数量不能超过 {}",
+                Self::MAX_CHAINS
+            )));
+        }
+
+        let mut primary_models = HashSet::new();
+        let mut has_fallback = false;
+        for chain in &self.chains {
+            let primary = chain.primary_model.trim();
+            if primary.is_empty() {
+                return Err(AppError::InvalidInput("首选模型 ID 不能为空".to_string()));
+            }
+            if !primary_models.insert(primary) {
+                return Err(AppError::InvalidInput(format!("首选模型重复: {primary}")));
+            }
+            if chain.fallback_models.len().saturating_add(1) > Self::MAX_MODELS_PER_CHAIN {
+                return Err(AppError::InvalidInput(format!(
+                    "单条模型降级链最多包含 {} 个模型",
+                    Self::MAX_MODELS_PER_CHAIN
+                )));
+            }
+
+            let mut models = HashSet::from([primary]);
+            for fallback in &chain.fallback_models {
+                let fallback = fallback.trim();
+                if fallback.is_empty() {
+                    return Err(AppError::InvalidInput("备用模型 ID 不能为空".to_string()));
+                }
+                if !models.insert(fallback) {
+                    return Err(AppError::InvalidInput(format!(
+                        "模型降级链存在重复模型: {fallback}"
+                    )));
+                }
+            }
+            has_fallback |= !chain.fallback_models.is_empty();
+        }
+
+        if self.enabled && !has_fallback {
+            return Err(AppError::InvalidInput(
+                "启用模型自动降级时至少需要一个备用模型".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 按 trim 后的最终出站模型名精确匹配；不做大小写归一。
+    pub fn chain_for(&self, primary_outbound_model: &str) -> Option<&ModelFallbackChain> {
+        let primary_outbound_model = primary_outbound_model.trim();
+        self.chains
+            .iter()
+            .find(|chain| chain.primary_model.trim() == primary_outbound_model)
+    }
+
+    pub fn is_effective(&self) -> bool {
+        self.enabled
+            && self
+                .chains
+                .iter()
+                .any(|chain| !chain.fallback_models.is_empty())
+    }
+}
+
 /// Local proxy request overrides applied after route/protocol transforms.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LocalProxyRequestOverrides {
@@ -531,6 +623,9 @@ pub struct ProviderMeta {
     /// models/gateways (and that error is non-retryable).
     #[serde(rename = "maxOutputTokens", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// Provider 内部模型自动降级策略；不投影到桌面 Agent 的 live 配置。
+    #[serde(rename = "modelFallback", skip_serializing_if = "Option::is_none")]
+    pub model_fallback: Option<ModelFallbackPolicy>,
     /// Custom User-Agent for local proxy routing.
     #[serde(rename = "customUserAgent", skip_serializing_if = "Option::is_none")]
     pub custom_user_agent: Option<String>,
@@ -1007,7 +1102,8 @@ pub struct OpenCodeModelLimit {
 mod tests {
     use super::{
         ClaudeModelConfig, CodexModelConfig, GeminiModelConfig, LocalProxyRequestOverrides,
-        OpenCodeProviderConfig, Provider, ProviderManager, ProviderMeta, UniversalProvider,
+        ModelFallbackChain, ModelFallbackPolicy, OpenCodeProviderConfig, Provider, ProviderManager,
+        ProviderMeta, UniversalProvider,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -1087,6 +1183,152 @@ mod tests {
         let overrides = decoded.local_proxy_request_overrides.unwrap();
         assert_eq!(overrides.headers.get("X-Test"), Some(&"yes".to_string()));
         assert_eq!(overrides.body.unwrap()["temperature"], 0.2);
+    }
+
+    #[test]
+    fn model_fallback_policy_serializes_camel_case_and_roundtrips() {
+        let policy = ModelFallbackPolicy {
+            enabled: true,
+            chains: vec![ModelFallbackChain {
+                primary_model: "gpt-5.6-sol".to_string(),
+                fallback_models: vec!["glm-5.2".to_string(), "deepseek-v4-flash".to_string()],
+            }],
+        };
+        let meta = ProviderMeta {
+            model_fallback: Some(policy.clone()),
+            ..ProviderMeta::default()
+        };
+
+        let value = serde_json::to_value(&meta).expect("serialize ProviderMeta");
+        assert_eq!(value["modelFallback"]["enabled"], true);
+        assert_eq!(
+            value["modelFallback"]["chains"][0]["primaryModel"],
+            "gpt-5.6-sol"
+        );
+        assert_eq!(
+            value["modelFallback"]["chains"][0]["fallbackModels"][0],
+            "glm-5.2"
+        );
+        assert!(value.get("model_fallback").is_none());
+        assert!(value["modelFallback"]["chains"][0]
+            .get("primary_model")
+            .is_none());
+
+        let decoded: ProviderMeta =
+            serde_json::from_value(value).expect("deserialize ProviderMeta");
+        assert_eq!(decoded.model_fallback, Some(policy));
+    }
+
+    #[test]
+    fn provider_meta_omits_model_fallback_by_default_and_reads_legacy_json() {
+        let value = serde_json::to_value(ProviderMeta::default()).expect("serialize ProviderMeta");
+        assert!(value.get("modelFallback").is_none());
+
+        let legacy: ProviderMeta = serde_json::from_value(json!({
+            "apiFormat": "anthropic",
+            "costMultiplier": "1"
+        }))
+        .expect("deserialize legacy ProviderMeta");
+        assert!(legacy.model_fallback.is_none());
+    }
+
+    fn chain(primary: &str, fallbacks: &[&str]) -> ModelFallbackChain {
+        ModelFallbackChain {
+            primary_model: primary.to_string(),
+            fallback_models: fallbacks.iter().map(|model| (*model).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn model_fallback_policy_validates_and_finds_exact_trimmed_primary() {
+        let policy = ModelFallbackPolicy {
+            enabled: true,
+            chains: vec![chain(" gpt-5.6-sol ", &["glm-5.2", "deepseek-v4-flash"])],
+        };
+
+        policy.validate().expect("valid model fallback policy");
+        assert!(policy.is_effective());
+        assert!(policy.chain_for("gpt-5.6-sol").is_some());
+        assert!(policy.chain_for("GPT-5.6-SOL").is_none());
+    }
+
+    #[test]
+    fn model_fallback_policy_rejects_empty_model_ids() {
+        for policy in [
+            ModelFallbackPolicy {
+                enabled: false,
+                chains: vec![chain(" ", &["glm-5.2"])],
+            },
+            ModelFallbackPolicy {
+                enabled: false,
+                chains: vec![chain("gpt-5.6-sol", &[" "])],
+            },
+        ] {
+            assert!(policy.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn model_fallback_policy_rejects_duplicate_models_within_chain() {
+        for fallbacks in [
+            vec!["gpt-5.6-sol"],
+            vec!["glm-5.2", "glm-5.2"],
+            vec![" glm-5.2 ", "glm-5.2"],
+        ] {
+            let policy = ModelFallbackPolicy {
+                enabled: false,
+                chains: vec![chain("gpt-5.6-sol", &fallbacks)],
+            };
+            assert!(policy.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn model_fallback_policy_rejects_duplicate_primary_across_chains() {
+        let policy = ModelFallbackPolicy {
+            enabled: false,
+            chains: vec![
+                chain("gpt-5.6-sol", &["glm-5.2"]),
+                chain(" gpt-5.6-sol ", &[]),
+            ],
+        };
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn enabled_model_fallback_policy_requires_a_real_fallback() {
+        let invalid = ModelFallbackPolicy {
+            enabled: true,
+            chains: vec![chain("gpt-5.6-sol", &[])],
+        };
+        assert!(invalid.validate().is_err());
+        assert!(!invalid.is_effective());
+
+        let disabled = ModelFallbackPolicy {
+            enabled: false,
+            chains: vec![chain("gpt-5.6-sol", &["glm-5.2"])],
+        };
+        disabled
+            .validate()
+            .expect("disabled policy may retain chains");
+        assert!(!disabled.is_effective());
+    }
+
+    #[test]
+    fn model_fallback_policy_enforces_chain_and_candidate_limits() {
+        let too_many_candidates = ModelFallbackPolicy {
+            enabled: false,
+            chains: vec![chain("m1", &["m2", "m3", "m4", "m5", "m6"])],
+        };
+        assert!(too_many_candidates.validate().is_err());
+
+        let too_many_chains = ModelFallbackPolicy {
+            enabled: false,
+            chains: (0..11)
+                .map(|index| chain(&format!("m{index}"), &[]))
+                .collect(),
+        };
+        assert!(too_many_chains.validate().is_err());
     }
 
     #[test]

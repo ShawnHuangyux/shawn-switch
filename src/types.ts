@@ -119,6 +119,16 @@ export interface AuthBinding {
   accountId?: string;
 }
 
+export interface ModelFallbackChain {
+  primaryModel: string;
+  fallbackModels?: string[];
+}
+
+export interface ModelFallbackPolicy {
+  enabled: boolean;
+  chains?: ModelFallbackChain[];
+}
+
 export interface ClaudeDesktopModelRoute {
   model: string;
   labelOverride?: string;
@@ -226,6 +236,8 @@ export interface ProviderMeta {
   // long/thinking-heavy responses. When set (>0) it takes precedence over the
   // request value and the default.
   maxOutputTokens?: number;
+  // Provider 内部模型自动降级策略（仅本地代理消费，不写入 Agent live 配置）
+  modelFallback?: ModelFallbackPolicy;
   // Custom User-Agent for local proxy routing. Only applied by the local proxy.
   customUserAgent?: string;
   // Local proxy request overrides. Only applied by the local proxy after route transforms.

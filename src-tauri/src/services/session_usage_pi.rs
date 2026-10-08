@@ -133,7 +133,7 @@ struct PiRequestIdentity {
 /// Import usage from every Pi session file discoverable by the session
 /// browser's current root and layout rules.
 pub fn sync_pi_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    let files = crate::session_manager::providers::pi::session_files()
+    let files = session_files()
         .map_err(|error| AppError::Config(format!("无法发现 Pi 会话: {error}")))?;
     Ok(sync_pi_files(db, &files))
 }
@@ -176,10 +176,10 @@ fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncRes
             "Pi 会话路径不是普通 JSONL 文件".to_string(),
         ));
     }
-    if metadata.len() > crate::session_manager::providers::pi::MAX_SESSION_BYTES {
+    if metadata.len() > MAX_SESSION_BYTES {
         return Err(AppError::Config(format!(
             "Pi 会话文件超过 {} 字节安全上限",
-            crate::session_manager::providers::pi::MAX_SESSION_BYTES
+            MAX_SESSION_BYTES
         )));
     }
 
@@ -259,9 +259,9 @@ fn get_pi_sync_state(db: &Database, file_path: &str) -> Result<Option<PiSyncStat
         return Ok(None);
     }
     let file_size = (encoded_revision >> REVISION_SIZE_SHIFT) & REVISION_SIZE_MASK;
-    if file_size > crate::session_manager::providers::pi::MAX_SESSION_BYTES
+    if file_size > MAX_SESSION_BYTES
         || last_line_offset < 0
-        || last_line_offset > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1
+        || last_line_offset > MAX_TREE_ENTRIES as i64 + 1
     {
         return Ok(None);
     }
@@ -371,7 +371,7 @@ fn parse_pi_file(
             return Err(AppError::Config("Pi 会话文件在读取期间被截断".to_string()));
         }
         bytes_read = bytes_read.saturating_add(read as u64);
-        if bytes_read > crate::session_manager::providers::pi::MAX_SESSION_BYTES {
+        if bytes_read > MAX_SESSION_BYTES {
             return Err(AppError::Config(
                 "Pi 会话文件读取时超过安全上限".to_string(),
             ));
@@ -391,10 +391,10 @@ fn parse_pi_file(
             }
         };
         line_number = line_number.saturating_add(1);
-        if line_number > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1 {
+        if line_number > MAX_TREE_ENTRIES as i64 + 1 {
             return Err(AppError::Config(format!(
                 "Pi 会话超过 {} 条 entry 安全上限",
-                crate::session_manager::providers::pi::MAX_TREE_ENTRIES
+                MAX_TREE_ENTRIES
             )));
         }
         if session_id.is_some() && line_number <= start_after_line {
@@ -417,7 +417,7 @@ fn parse_pi_file(
             session_id = value
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|id| crate::session_manager::providers::pi::is_valid_tree_id(id))
+                .filter(|id| is_valid_tree_id(id))
                 .map(str::to_string);
             if session_id.is_none() {
                 return Err(AppError::Config("Pi 会话 header 缺少 id".to_string()));
@@ -1522,7 +1522,7 @@ mod tests {
         let path = session_path(temp.path(), "oversized");
         File::create(&path)
             .expect("create sparse session")
-            .set_len(crate::session_manager::providers::pi::MAX_SESSION_BYTES + 1)
+            .set_len(MAX_SESSION_BYTES + 1)
             .expect("size sparse session");
 
         let db = Database::memory()?;
@@ -1531,5 +1531,197 @@ mod tests {
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("安全上限"));
         Ok(())
+    }
+}
+
+// =============================================================================
+// Pi session-file enumeration (moved in from session_manager::providers::pi when
+// batch-1 removed the session manager; only what sync_pi_usage needs)
+// =============================================================================
+
+const MAX_SESSION_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TREE_ENTRIES: usize = 500_000;
+const MAX_TREE_ID_BYTES: usize = 256;
+
+fn is_valid_tree_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_TREE_ID_BYTES
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PiSessionLayout {
+    Flat,
+    ProjectDirectories,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PiSessionRootResolution {
+    Available { root: PathBuf, layout: PiSessionLayout },
+    RequiresProjectContext { configured_path: String },
+    Unavailable { reason: String },
+}
+
+fn resolve_session_root() -> PiSessionRootResolution {
+    let home = crate::config::get_home_dir();
+    if let Some(raw) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR") {
+        if !raw.is_empty() {
+            return classify_configured_session_dir(
+                raw.to_string_lossy().as_ref(),
+                &home,
+                "environment",
+            );
+        }
+    }
+
+    match crate::pi_config::read_pi_native_defaults() {
+        Ok(defaults) => {
+            if let Some(value) = defaults.session_dir.filter(|value| !value.is_empty()) {
+                return classify_configured_session_dir(&value, &home, "settings");
+            }
+        }
+        Err(error) => {
+            return PiSessionRootResolution::Unavailable {
+                reason: error.to_string(),
+            };
+        }
+    }
+
+    match crate::pi_config::get_pi_agent_dir() {
+        Ok(agent_dir) => PiSessionRootResolution::Available {
+            root: agent_dir.join("sessions"),
+            layout: PiSessionLayout::ProjectDirectories,
+        },
+        Err(error) => PiSessionRootResolution::Unavailable {
+            reason: error.to_string(),
+        },
+    }
+}
+
+fn classify_configured_session_dir(
+    value: &str,
+    home: &Path,
+    source: &'static str,
+) -> PiSessionRootResolution {
+    match resolve_global_session_dir(value, home) {
+        Some(root) => match fs::metadata(&root) {
+            Ok(metadata) if !metadata.is_dir() => PiSessionRootResolution::Unavailable {
+                reason: format!(
+                    "Configured Pi session directory from {source} is not a directory: {}",
+                    root.display()
+                ),
+            },
+            Ok(_) => match fs::read_dir(&root) {
+                Ok(_) => PiSessionRootResolution::Available {
+                    root,
+                    layout: PiSessionLayout::Flat,
+                },
+                Err(error) => PiSessionRootResolution::Unavailable {
+                    reason: format!(
+                        "Configured Pi session directory from {source} is not readable ({}): {error}",
+                        root.display()
+                    ),
+                },
+            },
+            Err(error) => PiSessionRootResolution::Unavailable {
+                reason: format!(
+                    "Configured Pi session directory from {source} is unavailable ({}): {error}",
+                    root.display()
+                ),
+            },
+        },
+        None => PiSessionRootResolution::RequiresProjectContext {
+            configured_path: value.to_string(),
+        },
+    }
+}
+
+fn resolve_global_session_dir(value: &str, home: &Path) -> Option<PathBuf> {
+    let path = if value == "~" {
+        home.to_path_buf()
+    } else if let Some(suffix) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        home.join(suffix)
+    } else {
+        PathBuf::from(value)
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn session_files_from_resolution(
+    resolution: PiSessionRootResolution,
+) -> Result<Vec<PathBuf>, String> {
+    match resolution {
+        PiSessionRootResolution::Available { root, layout } => {
+            let mut files = Vec::new();
+            collect_jsonl_files(&root, layout, &mut files, false);
+            files.sort();
+            Ok(files)
+        }
+        PiSessionRootResolution::RequiresProjectContext { configured_path } => Err(format!(
+            "Pi sessionDir '{configured_path}' requires a project cwd and cannot be globally enumerated"
+        )),
+        PiSessionRootResolution::Unavailable { reason } => Err(reason),
+    }
+}
+
+/// Candidate JSONL files for the usage importer. Oversized files remain candidates
+/// so the importer can report them instead of silently treating an incomplete
+/// import as success.
+fn session_files() -> Result<Vec<PathBuf>, String> {
+    session_files_from_resolution(resolve_session_root())
+}
+
+fn collect_jsonl_files(
+    root: &Path,
+    layout: PiSessionLayout,
+    output: &mut Vec<PathBuf>,
+    enforce_size_limit: bool,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        match layout {
+            PiSessionLayout::Flat if file_type.is_file() => {
+                push_jsonl_file(&entry, output, enforce_size_limit);
+            }
+            PiSessionLayout::ProjectDirectories if file_type.is_dir() => {
+                let Ok(project_entries) = fs::read_dir(entry.path()) else {
+                    continue;
+                };
+                for project_entry in project_entries.flatten() {
+                    if project_entry
+                        .file_type()
+                        .is_ok_and(|file_type| file_type.is_file())
+                    {
+                        push_jsonl_file(&project_entry, output, enforce_size_limit);
+                    }
+                }
+            }
+            PiSessionLayout::Flat | PiSessionLayout::ProjectDirectories => {}
+        }
+    }
+}
+
+fn push_jsonl_file(entry: &fs::DirEntry, output: &mut Vec<PathBuf>, enforce_size_limit: bool) {
+    let path = entry.path();
+    if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+        && (!enforce_size_limit
+            || entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() <= MAX_SESSION_BYTES))
+    {
+        output.push(path);
     }
 }

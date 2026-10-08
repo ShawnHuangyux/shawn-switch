@@ -128,7 +128,13 @@ pub fn sync_grokbuild_usage(db: &Database) -> Result<SessionSyncResult, AppError
 /// 收集所有 Grok 会话的 updates.jsonl（含归档会话，与会话浏览器同根）
 fn collect_grok_updates_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for root in crate::session_manager::providers::grokbuild::session_roots() {
+    // 原 session_manager::providers::grokbuild::session_roots() 的等价实现:
+    // batch-1 移除 sessions 浏览器后,由本文件直接产出同两根目录
+    let config_dir = crate::grok_config::get_grok_config_dir();
+    for root in [
+        config_dir.join("sessions"),
+        config_dir.join("archived_sessions"),
+    ] {
         collect_files_named(&root, "updates.jsonl", &mut files, 0);
     }
     files

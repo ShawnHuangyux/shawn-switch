@@ -9,7 +9,6 @@ import {
   Minus,
   Play,
   Plus,
-  Terminal,
   Trash2,
   Zap,
 } from "lucide-react";
@@ -46,7 +45,6 @@ interface ProviderActionsProps {
   onDelete: () => void;
   onRemoveFromConfig?: () => void;
   onDisableOmo?: () => void;
-  onOpenTerminal?: () => void;
   isAutoFailoverEnabled?: boolean;
   isInFailoverQueue?: boolean;
   onToggleFailover?: (enabled: boolean) => void;
@@ -88,7 +86,6 @@ export function ProviderActions({
   onDelete,
   onRemoveFromConfig,
   onDisableOmo,
-  onOpenTerminal,
   isAutoFailoverEnabled = false,
   isInFailoverQueue = false,
   onToggleFailover,
@@ -443,21 +440,6 @@ export function ProviderActions({
         >
           <BarChart3 className="h-4 w-4" />
         </Button>
-
-        {onOpenTerminal && (
-          <Button
-            size="icon"
-            variant="ghost"
-            onClick={onOpenTerminal}
-            title={t("provider.openTerminal", "打开终端")}
-            className={cn(
-              iconButtonClass,
-              "hover:text-emerald-600 dark:hover:text-emerald-400",
-            )}
-          >
-            <Terminal className="h-4 w-4" />
-          </Button>
-        )}
 
         <Button
           size="icon"

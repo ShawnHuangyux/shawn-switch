@@ -10,7 +10,9 @@ use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::app_config::AppType;
 use crate::codex_config::{get_codex_auth_path, get_codex_config_path};
-use crate::config::{delete_file, get_claude_settings_path, read_json_file, write_json_file};
+use crate::config::{
+    delete_file, get_claude_settings_path, read_json_file, write_json_file, write_json_file_private,
+};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::provider::Provider;
@@ -1200,7 +1202,8 @@ impl LiveSnapshot {
                 // 回滚会把 auth.json 覆盖成快照或删掉，先留一份归档。
                 crate::codex_config::backup_codex_live_auth_if_valuable();
                 if let Some(value) = auth {
-                    write_json_file(&auth_path, value)?;
+                    // auth.json 是凭据文件：Unix 下强制 0600
+                    write_json_file_private(&auth_path, value)?;
                 } else if auth_path.exists() {
                     delete_file(&auth_path)?;
                 }

@@ -290,6 +290,15 @@ fn sort_json_keys(value: &Value) -> Value {
     }
 }
 
+/// 序列化 JSON 内容（键按字母排序 + pretty print，确保确定性输出）
+fn serialize_json_sorted<T: Serialize>(data: &T) -> Result<Vec<u8>, AppError> {
+    let value = serde_json::to_value(data).map_err(|e| AppError::JsonSerialize { source: e })?;
+    let sorted_value = sort_json_keys(&value);
+    let json = serde_json::to_string_pretty(&sorted_value)
+        .map_err(|e| AppError::JsonSerialize { source: e })?;
+    Ok(json.into_bytes())
+}
+
 /// 写入 JSON 配置文件并返回实际写入的字节。
 pub fn write_json_file_with_contents<T: Serialize>(
     path: &Path,
@@ -300,12 +309,7 @@ pub fn write_json_file_with_contents<T: Serialize>(
         fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
     }
 
-    let value = serde_json::to_value(data).map_err(|e| AppError::JsonSerialize { source: e })?;
-    let sorted_value = sort_json_keys(&value);
-    let json = serde_json::to_string_pretty(&sorted_value)
-        .map_err(|e| AppError::JsonSerialize { source: e })?;
-
-    let contents = json.into_bytes();
+    let contents = serialize_json_sorted(data)?;
     atomic_write(path, &contents)?;
     Ok(contents)
 }
@@ -313,6 +317,13 @@ pub fn write_json_file_with_contents<T: Serialize>(
 /// 写入 JSON 配置文件（键按字母排序，确保确定性输出）
 pub fn write_json_file<T: Serialize>(path: &Path, data: &T) -> Result<(), AppError> {
     write_json_file_with_contents(path, data).map(|_| ())
+}
+
+/// 写入包含凭据的 JSON 文件。落盘内容与 [`write_json_file`] 完全一致（键排序
+/// + pretty print），但 Unix 上强制 0600，避免同机其他用户读取。
+pub fn write_json_file_private<T: Serialize>(path: &Path, data: &T) -> Result<(), AppError> {
+    let contents = serialize_json_sorted(data)?;
+    atomic_write_private(path, &contents)
 }
 
 /// 原子写入文本文件（用于 TOML/纯文本）
@@ -331,6 +342,17 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AppError> {
 /// 原子写入包含凭据的文件。Unix 上新文件和替换文件始终使用 0600。
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), AppError> {
     atomic_write_with_unix_mode(path, data, Some(0o600))
+}
+
+/// 原子写入并显式指定 Unix 权限；`None` 表示沿用目标文件的既有权限。
+/// 相比"先写后 chmod"，权限在临时文件创建时就位，rename 后不存在放宽窗口。
+/// 非 Unix 平台忽略 `unix_mode`，等价于 [`atomic_write`]。
+pub fn atomic_write_with_mode(
+    path: &Path,
+    data: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), AppError> {
+    atomic_write_with_unix_mode(path, data, unix_mode)
 }
 
 fn atomic_write_with_unix_mode(
@@ -521,6 +543,43 @@ mod tests {
             "temporary files remain: {leftovers:?}"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// 凭据 JSON 的落盘内容必须与普通 JSON 写入完全一致（键排序 + pretty
+    /// print），只有 unix 权限收紧到 0600。
+    #[cfg(unix)]
+    #[test]
+    fn write_json_file_private_matches_write_json_file_but_is_owner_only() {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let private_path = dir.path().join("private.json");
+        let plain_path = dir.path().join("plain.json");
+        let value = json!({ "b": 1, "a": { "d": 2, "c": [ { "f": 3, "e": 4 } ] } });
+
+        write_json_file_private(&private_path, &value).unwrap();
+        write_json_file(&plain_path, &value).unwrap();
+
+        assert_eq!(
+            std::fs::read(&private_path).unwrap(),
+            std::fs::read(&plain_path).unwrap()
+        );
+
+        let mode = std::fs::metadata(&private_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "实际权限为 {:o}", mode & 0o777);
+
+        // 覆盖既有的宽松文件时同样收紧。
+        std::fs::set_permissions(&private_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_json_file_private(&private_path, &value).unwrap();
+        let mode = std::fs::metadata(&private_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

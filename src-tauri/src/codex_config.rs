@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    atomic_write, delete_file, get_home_dir, path_is_within, read_json_file,
-    sanitize_provider_name, write_json_file, write_text_file,
+    atomic_write_private, atomic_write_with_mode, delete_file, get_home_dir, path_is_within,
+    read_json_file, sanitize_provider_name, write_json_file, write_json_file_private,
+    write_text_file,
 };
 use crate::error::AppError;
 use crate::model_capabilities::{image_input_capability_from_modalities, ImageInputCapability};
@@ -164,13 +165,13 @@ impl CodexLiveFileState {
     fn restore(&self) -> Result<(), AppError> {
         match self.contents.as_deref() {
             Some(contents) => {
-                atomic_write(&self.path, contents)?;
+                // 捕获到的权限在临时文件创建时就位，回滚凭据文件（auth.json）
+                // 不会出现 rename 之后、chmod 之前短暂放宽为 umask 默认值的窗口。
                 #[cfg(unix)]
-                if let Some(mode) = self.mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&self.path, fs::Permissions::from_mode(mode))
-                        .map_err(|error| AppError::io(&self.path, error))?;
-                }
+                let mode = self.mode;
+                #[cfg(not(unix))]
+                let mode = None;
+                atomic_write_with_mode(&self.path, contents, mode)?;
                 Ok(())
             }
             None => delete_file(&self.path),
@@ -937,7 +938,7 @@ pub fn sync_codex_managed_oauth_live_auth_after_refresh(
     let was_recorded_managed = marker_path.exists()
         && codex_auth_matches_recorded_managed_oauth(&current_auth, account_id)?;
 
-    write_json_file(&auth_path, refreshed_auth)?;
+    write_json_file_private(&auth_path, refreshed_auth)?;
     if was_recorded_managed {
         record_codex_managed_oauth_live_auth(refreshed_auth)?;
     }
@@ -1018,14 +1019,14 @@ pub fn write_codex_live_atomic(
         toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
     }
 
-    // 第一步：写 auth.json
-    write_json_file(&auth_path, auth)?;
+    // 第一步：写 auth.json（凭据文件，Unix 下强制 0600）
+    write_json_file_private(&auth_path, auth)?;
 
     // 第二步：写 config.toml（失败则回滚 auth.json）
     if let Err(e) = write_text_file(&config_path, &cfg_text) {
         // 回滚 auth.json
         if let Some(bytes) = old_auth {
-            let _ = atomic_write(&auth_path, &bytes);
+            let _ = atomic_write_private(&auth_path, &bytes);
         } else {
             let _ = delete_file(&auth_path);
         }
@@ -3419,6 +3420,58 @@ mod tests {
 
         assert!(result.is_err(), "R1 live auth must reject an expected R0");
         assert_eq!(capture_codex_live_test_state(), before);
+    }
+
+    /// `auth.json` 存放 ChatGPT OAuth tokens 与 API key，落盘必须是 0600，
+    /// 而不是 umask 默认值（通常 0644，同机其他用户可读）。
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn write_codex_live_atomic_writes_owner_only_auth_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _home = CodexLiveTestHome::new();
+        let auth_path = get_codex_auth_path();
+        let auth = codex_managed_oauth_auth_value(
+            "account-a",
+            "access-r1",
+            Some("id-r1"),
+            "refresh-r1",
+            "2026-08-06T00:00:01Z",
+        );
+
+        write_codex_live_atomic(&auth, Some("model = \"gpt-5.5\"\n")).expect("write live bundle");
+
+        let mode = fs::metadata(&auth_path)
+            .expect("stat auth.json")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "auth.json 必须是 owner-only，实际为 {:o}",
+            mode & 0o777
+        );
+
+        // 覆盖既有的宽松权限文件时也要收紧，而不是沿用目标文件的 0644。
+        fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o644))
+            .expect("loosen auth.json");
+        write_codex_live_atomic(&auth, Some("model = \"gpt-5.5\"\n")).expect("rewrite live bundle");
+        let mode = fs::metadata(&auth_path)
+            .expect("stat rewritten auth.json")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // 键排序等既有落盘行为保持不变。
+        let bytes = fs::read(&auth_path).expect("read auth.json");
+        let expected = {
+            let scratch = tempfile::tempdir().expect("scratch dir");
+            let path = scratch.path().join("auth.json");
+            crate::config::write_json_file(&path, &auth).expect("reference write");
+            fs::read(&path).expect("read reference")
+        };
+        assert_eq!(bytes, expected);
     }
 
     #[test]

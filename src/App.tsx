@@ -12,7 +12,6 @@ import {
   Maximize2,
   Minimize2,
   X,
-  Book,
   Brain,
   History,
   BarChart2,
@@ -26,7 +25,7 @@ import {
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Provider, VisibleApps, VisibleModules } from "@/types";
 import type { EnvConflict } from "@/types/env";
-import { proxyKeys, useProvidersQuery, useSettingsQuery } from "@/lib/query";
+import { useProvidersQuery, useSettingsQuery } from "@/lib/query";
 import {
   piApi,
   providersApi,
@@ -58,7 +57,6 @@ import {
   DRAG_REGION_STYLE,
 } from "@/lib/platform";
 import { AppSwitcher } from "@/components/AppSwitcher";
-import { ProfileSwitcher } from "@/components/profiles/ProfileSwitcher";
 import { ProviderList } from "@/components/providers/ProviderList";
 import { AddProviderDialog } from "@/components/providers/AddProviderDialog";
 import { EditProviderDialog } from "@/components/providers/EditProviderDialog";
@@ -213,9 +211,6 @@ function App() {
   useEffect(() => {
     if (!settingsData) return;
     const hiddenModuleViews: Partial<Record<View, boolean>> = {
-      mcp: !visibleModules.mcp,
-      prompts: !visibleModules.prompts,
-      sessions: !visibleModules.sessions,
       workspace: !visibleModules.workspace,
     };
     if (hiddenModuleViews[currentView]) {
@@ -301,16 +296,15 @@ function App() {
   const { data: openclawHealthWarnings = [] } =
     useOpenClawHealth(isOpenClawView);
   const hasSessionSupport =
-    visibleModules.sessions &&
-    (sharedFeatureApp === "claude" ||
-      sharedFeatureApp === "codex" ||
-      sharedFeatureApp === "grokbuild" ||
-      sharedFeatureApp === "opencode" ||
-      sharedFeatureApp === "openclaw" ||
-      sharedFeatureApp === "gemini" ||
-      sharedFeatureApp === "hermes" ||
-      sharedFeatureApp === "pi");
-  const hasMcpSupport = visibleModules.mcp && sharedFeatureApp !== "pi";
+    sharedFeatureApp === "claude" ||
+    sharedFeatureApp === "codex" ||
+    sharedFeatureApp === "grokbuild" ||
+    sharedFeatureApp === "opencode" ||
+    sharedFeatureApp === "openclaw" ||
+    sharedFeatureApp === "gemini" ||
+    sharedFeatureApp === "hermes" ||
+    sharedFeatureApp === "pi";
+  const hasMcpSupport = sharedFeatureApp !== "pi";
 
   const {
     addProvider,
@@ -444,20 +438,6 @@ function App() {
     } catch (error) {
       console.error("[App] Failed to update tray menu", error);
     }
-  });
-
-  // 应用项目后刷新相关缓存（providers 由既有 provider-switched 监听承接；
-  // proxy 状态由后端直接改 DB，不走 mutation，必须显式刷新）
-  useTauriEvent("profile-applied", async () => {
-    await queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    await queryClient.invalidateQueries({ queryKey: ["mcp", "all"] });
-    await queryClient.invalidateQueries({
-      queryKey: proxyKeys.takeoverStatus,
-    });
-    await queryClient.invalidateQueries({ queryKey: proxyKeys.status });
-    await queryClient.invalidateQueries({
-      queryKey: ["providers", "claude-desktop"],
-    });
   });
 
   useTauriEvent<SyncStatusUpdatedPayload | null | undefined>(
@@ -1330,17 +1310,6 @@ function App() {
                   ) : null}
                 </div>
               )}
-            {currentView === "providers" &&
-              (settingsData?.showProfileSwitcher ?? true) && (
-                <div
-                  className="flex shrink-0 items-center"
-                  style={{ WebkitAppRegion: "no-drag" } as any}
-                >
-                  <ProfileSwitcher activeApp={activeApp} />
-                </div>
-              )}
-            {/* 弹性中段：空间不足时由 AppSwitcher 自行收纳溢出应用；
-                justify-end + overflow-hidden 只裁剪 resize 瞬间的过渡帧 */}
             <div className="flex flex-1 min-w-0 items-center justify-end overflow-hidden py-4">
               {currentView === "providers" && (
                 <AppSwitcher
@@ -1502,17 +1471,6 @@ function App() {
                             </>
                           ) : (
                             <>
-                              {visibleModules.prompts && (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => setCurrentView("prompts")}
-                                  className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
-                                  title={t("prompts.manage")}
-                                >
-                                  <Book className="w-4 h-4" />
-                                </Button>
-                              )}
                               <Button
                                 variant="ghost"
                                 size="sm"

@@ -190,18 +190,18 @@ describe("SettingsPage integration", () => {
       expect(screen.getByText("language:zh")).toBeInTheDocument(),
     );
 
-    const mcpToggle = await screen.findByLabelText(
-      "settings.moduleVisibility.mcp",
+    const workspaceToggle = await screen.findByLabelText(
+      "settings.moduleVisibility.workspace",
     );
-    expect(mcpToggle).not.toBeChecked();
 
-    fireEvent.click(mcpToggle);
+    // workspace defaults visible
+    expect(workspaceToggle).toBeChecked();
+
+    fireEvent.click(workspaceToggle);
 
     await waitFor(() =>
-      expect(getSettings().visibleModules?.mcp).toBe(true),
+      expect(getSettings().visibleModules?.workspace).toBe(false),
     );
-    // Core surfaces are not part of the switch table; other modules untouched.
-    expect(getSettings().visibleModules?.prompts).toBe(false);
   });
 
   it("saves settings and handles restart prompt", async () => {

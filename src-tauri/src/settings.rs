@@ -90,24 +90,13 @@ impl VisibleApps {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibleModules {
-    #[serde(default)]
-    pub mcp: bool,
-    #[serde(default)]
-    pub prompts: bool,
-    #[serde(default)]
-    pub sessions: bool,
     #[serde(default = "default_true")]
     pub workspace: bool,
 }
 
 impl Default for VisibleModules {
     fn default() -> Self {
-        Self {
-            mcp: false,
-            prompts: false,
-            sessions: false,
-            workspace: true,
-        }
+        Self { workspace: true }
     }
 }
 
@@ -421,9 +410,6 @@ pub struct AppSettings {
     /// Whether to show the failover toggle independently on the main page
     #[serde(default)]
     pub enable_failover_toggle: bool,
-    /// Whether to show the project profile switcher on the main page header
-    #[serde(default = "default_show_profile_switcher")]
-    pub show_profile_switcher: bool,
     /// Keep Codex ChatGPT login material in auth.json when switching to third-party providers.
     ///
     /// Defaults to true. Codex keeps the ChatGPT login and a third-party
@@ -551,10 +537,6 @@ fn default_minimize_to_tray_on_close() -> bool {
     true
 }
 
-fn default_show_profile_switcher() -> bool {
-    true
-}
-
 fn default_preserve_codex_official_auth_on_switch() -> bool {
     true
 }
@@ -574,7 +556,6 @@ impl Default for AppSettings {
             usage_confirmed: None,
             usage_dashboard_refresh_interval_ms: None,
             enable_failover_toggle: false,
-            show_profile_switcher: true,
             preserve_codex_official_auth_on_switch: true,
             unify_codex_session_history: false,
             unify_codex_migrate_existing: None,

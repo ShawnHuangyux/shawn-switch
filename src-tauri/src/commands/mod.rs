@@ -19,7 +19,7 @@ mod omo;
 mod openclaw;
 mod pi;
 mod plugin;
-mod profile;
+
 mod prompt;
 mod provider;
 mod proxy;
@@ -55,7 +55,7 @@ pub use omo::*;
 pub use openclaw::*;
 pub(crate) use pi::*;
 pub use plugin::*;
-pub use profile::*;
+
 pub use prompt::*;
 pub use provider::*;
 pub use proxy::*;

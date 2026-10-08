@@ -310,9 +310,6 @@ export interface VisibleApps {
 
 // 主页面显示的功能模块（Provider / 代理 / 用量为核心功能，不参与开关）
 export interface VisibleModules {
-  mcp: boolean;
-  prompts: boolean;
-  sessions: boolean;
   workspace: boolean;
 }
 
@@ -395,8 +392,6 @@ export interface Settings {
   usageDashboardRefreshIntervalMs?: number;
   // Whether to show the failover toggle independently on the main page
   enableFailoverToggle?: boolean;
-  // Whether to show the project profile switcher on the main page header
-  showProfileSwitcher?: boolean;
   // Preserve Codex ChatGPT login in auth.json when switching third-party providers
   preserveCodexOfficialAuthOnSwitch?: boolean;
   // Run official Codex under the shared "custom" provider id so future

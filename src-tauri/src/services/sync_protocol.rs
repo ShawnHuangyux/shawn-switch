@@ -1,6 +1,7 @@
 //! Transport-agnostic sync protocol layer.
 //!
-//! Shared by WebDAV, S3, and future transports. Artifact set: `db.sql` + `skills.zip`.
+//! Shared by WebDAV, S3, and future transports. Artifact set: `db.sql` + `skills.zip`
+//! (the latter is retained as an empty placeholder for wire-format compatibility).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,12 +15,9 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 use crate::error::AppError;
-use crate::services::skill::{skill_state_read_guard, skill_state_write_guard};
 
 // Re-export archive functions for use by transport layers.
-pub(crate) use super::webdav_sync::archive::{
-    backup_current_skills, restore_skills_from_backup, restore_skills_zip, zip_skills_ssot,
-};
+pub(crate) use super::webdav_sync::archive::{restore_skills_zip, zip_skills_ssot};
 
 // ─── Protocol constants ──────────────────────────────────────
 
@@ -149,15 +147,11 @@ impl RemoteLayout {
 pub(crate) fn build_local_snapshot(
     db: &crate::database::Database,
 ) -> Result<LocalSnapshot, AppError> {
-    // Keep the DB's skill rows and the filesystem SSOT at one logical point in
-    // time. Skill writers take the matching write guard around both mutations.
-    let _skill_state_guard = skill_state_read_guard();
-
     // Export database to SQL string
     let sql_string = db.export_sql_string_for_sync()?;
     let db_sql = sql_string.into_bytes();
 
-    // Pack skills into deterministic ZIP
+    // Pack skills into deterministic ZIP (empty placeholder — feature removed)
     let tmp = tempdir().map_err(|e| {
         io_context_localized(
             "sync.snapshot_tmpdir_failed",
@@ -366,26 +360,13 @@ pub(crate) fn apply_snapshot(
             format!("SQL is not valid UTF-8: {e}"),
         )
     })?;
-    // Exclude installs, uninstalls, updates, and local projection while Skills
-    // are backed up/replaced and the corresponding database snapshot is applied.
-    let _skill_state_guard = skill_state_write_guard();
-    let skills_backup = backup_current_skills()?;
 
-    // Replace skills first, then import database; roll back skills on DB failure.
+    // Skills feature removed: skills_zip is now an empty placeholder. We still
+    // invoke restore_skills_zip to keep the wire format exercised; it is a
+    // no-op for content. On DB failure there is nothing to roll back.
     restore_skills_zip(skills_zip)?;
 
-    if let Err(db_err) = db.import_sql_string_for_sync(sql_str) {
-        if let Err(rollback_err) = restore_skills_from_backup(&skills_backup) {
-            return Err(localized(
-                "sync.db_import_and_rollback_failed",
-                format!("导入数据库失败: {db_err}; 同时回滚 Skills 失败: {rollback_err}"),
-                format!(
-                    "Database import failed: {db_err}; skills rollback also failed: {rollback_err}"
-                ),
-            ));
-        }
-        return Err(db_err);
-    }
+    db.import_sql_string_for_sync(sql_str)?;
 
     Ok(())
 }

@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use crate::services::skill::SkillStore;
+// Skills feature removed (trim-plan 2.1): `SkillStore`, `InstalledSkill`,
+// `UnmanagedSkill`, and `SkillApps` are kept here as `#[allow(dead_code)]`
+// types purely for backward-compatible deserialization of historical
+// `~/.cc-switch/config.json` files. They are not referenced elsewhere.
+use chrono::{DateTime, Utc};
 
 /// MCP 服务器应用状态（标记应用到哪些客户端）
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -88,6 +92,8 @@ impl McpApps {
 }
 
 /// Skill 应用启用状态（标记 Skill 应用到哪些客户端）
+/// （已弃用：Skills 管理功能已移除；仅为反序列化历史 InstalledSkill 保留）
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SkillApps {
     #[serde(default)]
@@ -106,6 +112,7 @@ pub struct SkillApps {
     pub pi: bool,
 }
 
+#[allow(dead_code)]
 impl SkillApps {
     /// 检查指定应用是否启用
     pub fn is_enabled_for(&self, app: &AppType) -> bool {
@@ -198,6 +205,8 @@ impl SkillApps {
 }
 
 /// 已安装的 Skill（v3.10.0+ 统一结构）
+/// （已弃用：Skills 管理功能已移除；仅为反序列化历史配置保留）
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledSkill {
@@ -235,6 +244,8 @@ pub struct InstalledSkill {
 }
 
 /// 未管理的 Skill（在应用目录中发现但未被 CC Switch 管理）
+/// （已弃用：Skills 管理功能已移除；仅为反序列化历史配置保留）
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnmanagedSkill {
@@ -249,6 +260,46 @@ pub struct UnmanagedSkill {
     pub found_in: Vec<String>,
     /// 发现路径（首个匹配的完整路径）
     pub path: String,
+}
+
+// ─── Deprecated skill types (kept for backward deserialization) ────────────
+
+/// 仓库配置（已弃用：Skills 管理功能已移除；仅为反序列化历史配置保留）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRepo {
+    /// GitHub 用户/组织名
+    pub owner: String,
+    /// 仓库名称
+    pub name: String,
+    /// 分支 (默认 "main")
+    pub branch: String,
+    /// 是否启用
+    pub enabled: bool,
+}
+
+/// 技能安装状态（已弃用：Skills 管理功能已移除）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillState {
+    /// 是否已安装
+    pub installed: bool,
+    /// 安装时间
+    #[serde(rename = "installedAt")]
+    pub installed_at: DateTime<Utc>,
+}
+
+/// 持久化存储结构（已弃用：Skills 管理功能已移除；仅为反序列化历史
+/// `~/.cc-switch/config.json` / `skills.json` 保留）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillStore {
+    /// directory -> 安装状态（旧版兼容，新版不使用）
+    #[serde(default)]
+    pub skills: HashMap<String, SkillState>,
+    /// 仓库列表
+    #[serde(default)]
+    pub repos: Vec<SkillRepo>,
 }
 
 /// MCP 服务器定义（v3.7.0 统一结构）

@@ -43,7 +43,6 @@ export const DEFAULT_VISIBLE_APPS: VisibleApps = {
 export type ModuleId = keyof VisibleModules;
 
 export const MODULE_IDS: ModuleId[] = [
-  "skills",
   "mcp",
   "prompts",
   "sessions",
@@ -52,11 +51,10 @@ export const MODULE_IDS: ModuleId[] = [
 
 /**
  * Low-frequency management surfaces are hidden by default: most users manage
- * skills / MCP / prompts inside Claude Code or Codex itself, not here. Provider
+ * MCP / prompts inside Claude Code or Codex itself, not here. Provider
  * switching, the local proxy and usage stay unconditionally available.
  */
 export const DEFAULT_VISIBLE_MODULES: VisibleModules = {
-  skills: false,
   mcp: false,
   prompts: false,
   sessions: false,

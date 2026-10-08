@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Book, FolderOpen, History, Wrench } from "lucide-react";
+import { Book, FolderOpen, History } from "lucide-react";
 import { ToggleRow } from "@/components/ui/toggle-row";
 import { McpIcon } from "@/components/BrandIcons";
 import type { SettingsFormState } from "@/hooks/useSettings";
@@ -19,11 +19,6 @@ const MODULE_CONFIG: Record<
   ModuleId,
   { icon: React.ReactNode; titleKey: string; descriptionKey: string }
 > = {
-  skills: {
-    icon: <Wrench className="h-4 w-4 text-amber-500" />,
-    titleKey: "settings.moduleVisibility.skills",
-    descriptionKey: "settings.moduleVisibility.skillsDescription",
-  },
   mcp: {
     icon: <McpIcon size={16} />,
     titleKey: "settings.moduleVisibility.mcp",

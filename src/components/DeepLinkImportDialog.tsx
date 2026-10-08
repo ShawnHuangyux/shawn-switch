@@ -165,22 +165,6 @@ export function DeepLinkImportDialog() {
           });
         } else if (result.type === "mcp") {
           await refreshMcp(result);
-        } else if (result.type === "skill") {
-          // Refresh Skills with aggressive strategy
-          queryClient.invalidateQueries({
-            queryKey: ["skills"],
-            refetchType: "all",
-          });
-          await queryClient.refetchQueries({
-            queryKey: ["skills"],
-            type: "all",
-          });
-          toast.success(t("deeplink.skillImportSuccess"), {
-            description: t("deeplink.skillImportSuccessDescription", {
-              repo: request.repo,
-            }),
-            closeButton: true,
-          });
         }
       } else if (isMcpImportResult(result)) {
         // 兜底处理：旧版本后端可能未返回 type 字段
@@ -264,8 +248,6 @@ export function DeepLinkImportDialog() {
         return t("deeplink.importPrompt");
       case "mcp":
         return t("deeplink.importMcp");
-      case "skill":
-        return t("deeplink.importSkill");
       default:
         return t("deeplink.confirmImport");
     }
@@ -278,8 +260,6 @@ export function DeepLinkImportDialog() {
         return t("deeplink.importPromptDescription");
       case "mcp":
         return t("deeplink.importMcpDescription");
-      case "skill":
-        return t("deeplink.importSkillDescription");
       default:
         return t("deeplink.confirmImportDescription");
     }

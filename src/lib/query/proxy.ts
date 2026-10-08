@@ -59,8 +59,13 @@ export function useSetProxyTakeoverForApp() {
   return useMutation({
     mutationFn: ({ appType, enabled }: { appType: string; enabled: boolean }) =>
       proxyApi.setProxyTakeoverForApp(appType, enabled),
-    onSuccess: () => {
+    onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: proxyKeys.takeoverStatus });
+      // 接管开关写的就是 appConfig 缓存里的 `enabled` 那一列。不一起失效，路由设置
+      // 面板就会拿着过期的 enabled 回写，把接管静默关掉。
+      queryClient.invalidateQueries({
+        queryKey: proxyKeys.appConfig(variables.appType),
+      });
     },
   });
 }

@@ -206,6 +206,118 @@ describe("EditProviderDialog", () => {
     });
   });
 
+  it("保留 Claude 数据库中的模型 env，避免接管投影过的 live 配置把默认模型清空", async () => {
+    // 代理接管会把 12 个模型 env 键从 ~/.claude/settings.json 里整批删掉，只把 4 个
+    // 角色键写成固定别名，ANTHROPIC_MODEL 永不写回（services/proxy.rs:509+569）。
+    // 那是投影不是配置，绝不能反向覆盖数据库——否则默认模型显示为空，一保存就真没了。
+    const provider: Provider = {
+      id: "aihub",
+      name: "AI Hub",
+      category: "aggregator",
+      settingsConfig: {
+        env: {
+          ANTHROPIC_BASE_URL: "https://api.aihub.example",
+          ANTHROPIC_AUTH_TOKEN: "db-token",
+          ANTHROPIC_MODEL: "glm-5.4",
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.4",
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4-max",
+        },
+        permissions: { allow: ["Read"] },
+      },
+    };
+    // 接管投影：base_url 指向本地代理、token 变占位符、ANTHROPIC_MODEL 没了、
+    // 角色键变成固定别名。
+    const liveSettings = {
+      env: {
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:8118",
+        ANTHROPIC_AUTH_TOKEN: "PROXY_MANAGED",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6",
+        ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-4-8",
+      },
+      permissions: { allow: ["Read"] },
+    };
+    const handleSubmit = vi.fn().mockResolvedValue(undefined);
+
+    apiMocks.getCurrent.mockResolvedValue(provider.id);
+    apiMocks.getLiveProviderSettings.mockResolvedValue(liveSettings);
+
+    render(
+      <EditProviderDialog
+        open
+        provider={provider}
+        onOpenChange={vi.fn()}
+        onSubmit={handleSubmit}
+        appId="claude"
+      />,
+    );
+
+    // live 的非模型字段照常生效（base_url / 占位符 / permissions），
+    // 但模型 env 一律以数据库为准。
+    const expected = {
+      ...liveSettings,
+      env: {
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:8118",
+        ANTHROPIC_AUTH_TOKEN: "PROXY_MANAGED",
+        ANTHROPIC_MODEL: "glm-5.4",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.4",
+        ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4-max",
+      },
+    };
+
+    await waitFor(() => {
+      expect(
+        JSON.parse(screen.getByTestId("settings-config").textContent ?? "{}"),
+      ).toEqual(expected);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "common.save" }));
+
+    await waitFor(() => expect(handleSubmit).toHaveBeenCalledTimes(1));
+    expect(handleSubmit.mock.calls[0][0].provider.settingsConfig).toEqual(
+      expected,
+    );
+  });
+
+  it("数据库里没配某个模型 env 时，不会把 live 的接管别名当成用户配置留下", async () => {
+    const provider: Provider = {
+      id: "aihub",
+      name: "AI Hub",
+      category: "aggregator",
+      settingsConfig: {
+        env: { ANTHROPIC_BASE_URL: "https://api.aihub.example" },
+      },
+    };
+    const liveSettings = {
+      env: {
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:8118",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6",
+        ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "AI Hub",
+      },
+    };
+    const handleSubmit = vi.fn().mockResolvedValue(undefined);
+
+    apiMocks.getCurrent.mockResolvedValue(provider.id);
+    apiMocks.getLiveProviderSettings.mockResolvedValue(liveSettings);
+
+    render(
+      <EditProviderDialog
+        open
+        provider={provider}
+        onOpenChange={vi.fn()}
+        onSubmit={handleSubmit}
+        appId="claude"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        JSON.parse(screen.getByTestId("settings-config").textContent ?? "{}"),
+      ).toEqual({
+        env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:8118" },
+      });
+    });
+  });
+
   it("代理接管中编辑 Codex 供应商时展示数据库配置而不是读取 live 代理配置", async () => {
     const provider: Provider = {
       id: "deepseek",

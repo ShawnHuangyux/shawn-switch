@@ -1,8 +1,19 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render as rtlRender, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactElement } from "react";
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it, vi } from "vitest";
 import { GrokBuildProviderForm } from "@/components/providers/forms/GrokBuildProviderForm";
+import { createTestQueryClient } from "../utils/testQueryClient";
+
+// 表单里的模型降级开关会查 app 级阶梯（react-query），所以渲染需要 QueryClient。
+const render = (ui: ReactElement) =>
+  rtlRender(
+    <QueryClientProvider client={createTestQueryClient()}>
+      {ui}
+    </QueryClientProvider>,
+  );
 
 vi.mock("@/components/JsonEditor", () => ({
   default: ({

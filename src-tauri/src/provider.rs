@@ -424,7 +424,10 @@ pub struct ModelFallbackChain {
     pub fallback_models: Vec<String>,
 }
 
-/// Provider 级模型降级策略，只存在 CC Switch 内部元数据中，不写入 live 配置。
+/// app 级模型降级阶梯，只存在 CC Switch 内部配置中，不写入 live 配置。
+///
+/// 对所有参与降级的 Provider 共用。Provider 侧只保留 `model_fallback_enabled`
+/// 布尔开关。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelFallbackPolicy {
@@ -623,9 +626,16 @@ pub struct ProviderMeta {
     /// models/gateways (and that error is non-retryable).
     #[serde(rename = "maxOutputTokens", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    /// Provider 内部模型自动降级策略；不投影到桌面 Agent 的 live 配置。
-    #[serde(rename = "modelFallback", skip_serializing_if = "Option::is_none")]
-    pub model_fallback: Option<ModelFallbackPolicy>,
+    /// 该 Provider 是否参与模型自动降级；不投影到桌面 Agent 的 live 配置。
+    ///
+    /// 降级链本身是 app 级全局阶梯（见 `ModelFallbackPolicy`），不再逐 Provider
+    /// 存放——模型主序的广度优先扫描要求所有 Provider 共用同一份阶梯，否则
+    /// "外层按哪家的链下探"没有确定答案。
+    #[serde(
+        rename = "modelFallbackEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_fallback_enabled: Option<bool>,
     /// Custom User-Agent for local proxy routing.
     #[serde(rename = "customUserAgent", skip_serializing_if = "Option::is_none")]
     pub custom_user_agent: Option<String>,
@@ -1186,50 +1196,46 @@ mod tests {
     }
 
     #[test]
-    fn model_fallback_policy_serializes_camel_case_and_roundtrips() {
-        let policy = ModelFallbackPolicy {
+    fn model_fallback_ladder_serializes_camel_case_and_roundtrips() {
+        let ladder = ModelFallbackPolicy {
             enabled: true,
             chains: vec![ModelFallbackChain {
                 primary_model: "gpt-5.6-sol".to_string(),
                 fallback_models: vec!["glm-5.2".to_string(), "deepseek-v4-flash".to_string()],
             }],
         };
-        let meta = ProviderMeta {
-            model_fallback: Some(policy.clone()),
-            ..ProviderMeta::default()
-        };
 
-        let value = serde_json::to_value(&meta).expect("serialize ProviderMeta");
-        assert_eq!(value["modelFallback"]["enabled"], true);
-        assert_eq!(
-            value["modelFallback"]["chains"][0]["primaryModel"],
-            "gpt-5.6-sol"
-        );
-        assert_eq!(
-            value["modelFallback"]["chains"][0]["fallbackModels"][0],
-            "glm-5.2"
-        );
-        assert!(value.get("model_fallback").is_none());
-        assert!(value["modelFallback"]["chains"][0]
-            .get("primary_model")
-            .is_none());
+        let value = serde_json::to_value(&ladder).expect("serialize ladder");
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["chains"][0]["primaryModel"], "gpt-5.6-sol");
+        assert_eq!(value["chains"][0]["fallbackModels"][0], "glm-5.2");
+        assert!(value["chains"][0].get("primary_model").is_none());
 
-        let decoded: ProviderMeta =
-            serde_json::from_value(value).expect("deserialize ProviderMeta");
-        assert_eq!(decoded.model_fallback, Some(policy));
+        let decoded: ModelFallbackPolicy =
+            serde_json::from_value(value).expect("deserialize ladder");
+        assert_eq!(decoded, ladder);
     }
 
     #[test]
-    fn provider_meta_omits_model_fallback_by_default_and_reads_legacy_json() {
+    fn provider_meta_carries_only_the_model_fallback_opt_in_flag() {
         let value = serde_json::to_value(ProviderMeta::default()).expect("serialize ProviderMeta");
-        assert!(value.get("modelFallback").is_none());
+        assert!(value.get("modelFallbackEnabled").is_none());
 
+        let meta = ProviderMeta {
+            model_fallback_enabled: Some(true),
+            ..ProviderMeta::default()
+        };
+        let value = serde_json::to_value(&meta).expect("serialize ProviderMeta");
+        assert_eq!(value["modelFallbackEnabled"], true);
+        assert!(value.get("model_fallback_enabled").is_none());
+
+        // 迁移前的 meta（链内联在 provider 上）不该让反序列化失败。
         let legacy: ProviderMeta = serde_json::from_value(json!({
             "apiFormat": "anthropic",
-            "costMultiplier": "1"
+            "modelFallback": {"enabled": true, "chains": []}
         }))
         .expect("deserialize legacy ProviderMeta");
-        assert!(legacy.model_fallback.is_none());
+        assert!(legacy.model_fallback_enabled.is_none());
     }
 
     fn chain(primary: &str, fallbacks: &[&str]) -> ModelFallbackChain {

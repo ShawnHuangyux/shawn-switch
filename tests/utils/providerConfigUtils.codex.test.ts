@@ -11,6 +11,30 @@ import {
   updateCodexExperimentalBearerToken,
 } from "@/utils/providerConfigUtils";
 
+describe("extractCodexModelName 与后端根表语义一致", () => {
+  // 后端 `extract_codex_model_from_toml` 是 `doc.get("model")` —— 真正的 TOML
+  // 根表查找。前端曾用「第一个表头以上逐行正则」近似，认不出 `[[array]]` 表头，
+  // 会把表内的 model 当顶层读出来。
+  it("忽略 `[[array]]` 表头之后的 model", () => {
+    const input = [
+      'model_provider = "custom"',
+      "",
+      "[[profiles]]",
+      'model = "inside-array-table"',
+      "",
+    ].join("\n");
+
+    expect(extractCodexModelName(input)).toBeUndefined();
+  });
+
+  it("解析不了的半截 TOML 退回逐行扫描，不清空已填的模型", () => {
+    // 表单里编辑到一半的 TOML 本来就是非法的；此时把默认模型清空比读错更糟。
+    const halfEdited = 'model = "gpt-5.6"\n[model_providers.custom\n';
+
+    expect(extractCodexModelName(halfEdited)).toBe("gpt-5.6");
+  });
+});
+
 describe("Codex TOML utils", () => {
   it("removes base_url line when set to empty", () => {
     const input = [
@@ -68,9 +92,9 @@ describe("Codex TOML utils", () => {
       "",
       "[model_providers.custom]",
       'name = "custom"',
-      "base_url = \"https://su'us.codes/v1\"",
+      'base_url = "https://su\'us.codes/v1"',
       'wire_api = "responses"',
-      'requires_openai_auth = true',
+      "requires_openai_auth = true",
       "",
     ].join("\n");
 
@@ -91,7 +115,7 @@ describe("Codex TOML utils", () => {
       'base_url = "https://old.example/v1"',
       'base_url = "https://older.example/v1"',
       'wire_api = "responses"',
-      'requires_openai_auth = true',
+      "requires_openai_auth = true",
       "",
     ].join("\n");
 

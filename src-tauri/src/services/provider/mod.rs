@@ -1465,24 +1465,19 @@ GEMINI_TIMEOUT_MS=30000
         assert_eq!(value.get("theme").and_then(|v| v.as_str()), Some("dark"));
     }
 
+    /// 降级链已升为 app 级全局阶梯，其校验搬到了 proxy 配置保存路径；
+    /// Provider 侧只剩一个布尔开关，保存时不再有可拒绝的内容。
     #[test]
-    fn validate_provider_settings_rejects_invalid_model_fallback_policy() {
+    fn validate_provider_settings_accepts_model_fallback_opt_in_flag() {
         let mut provider =
             Provider::with_id("claude".into(), "Claude".into(), json!({ "env": {} }), None);
         provider.meta = Some(ProviderMeta {
-            model_fallback: Some(crate::provider::ModelFallbackPolicy {
-                enabled: true,
-                chains: vec![crate::provider::ModelFallbackChain {
-                    primary_model: "gpt-5.6-sol".to_string(),
-                    fallback_models: Vec::new(),
-                }],
-            }),
+            model_fallback_enabled: Some(true),
             ..ProviderMeta::default()
         });
 
-        let err = ProviderService::validate_provider_settings(&AppType::Claude, &provider)
-            .expect_err("enabled policy without fallback must be rejected before save");
-        assert!(matches!(err, AppError::InvalidInput(_)));
+        ProviderService::validate_provider_settings(&AppType::Claude, &provider)
+            .expect("opt-in flag alone is always valid");
     }
 
     #[test]
@@ -2551,17 +2546,27 @@ wire_api = "responses"
                 )
                 .as_deref(),
                 Some("cli-refresh-b1"),
-                "B's CLI generation must be adopted before third-party auth overwrites auth.json"
+                "B's CLI generation must be adopted before the switch rewrites live auth"
             );
-            let live_third_party: Value =
-                read_json_file(&crate::codex_config::get_codex_auth_path())
-                    .expect("read third-party auth");
-            assert_eq!(
-                live_third_party
-                    .get("OPENAI_API_KEY")
-                    .and_then(Value::as_str),
-                Some("sk-third-party")
+            // Third-party keys live in config.toml, not auth.json: Codex keeps
+            // the ChatGPT login in the same auth.json slot, so parking a
+            // provider key there would destroy it.
+            let live_config = std::fs::read_to_string(crate::codex_config::get_codex_config_path())
+                .expect("read third-party config");
+            assert!(
+                live_config.contains("experimental_bearer_token = \"sk-third-party\""),
+                "third-party key must be written into config.toml, got: {live_config}"
             );
+            let live_auth_path = crate::codex_config::get_codex_auth_path();
+            if live_auth_path.exists() {
+                let live_auth: Value =
+                    read_json_file(&live_auth_path).expect("read third-party auth");
+                assert_ne!(
+                    live_auth.get("OPENAI_API_KEY").and_then(Value::as_str),
+                    Some("sk-third-party"),
+                    "third-party key must never be parked in auth.json"
+                );
+            }
         });
     }
 
@@ -6356,9 +6361,6 @@ impl ProviderService {
             }
             if let Some(source) = meta.pricing_model_source.as_deref() {
                 validate_pricing_source(source)?;
-            }
-            if let Some(model_fallback) = &meta.model_fallback {
-                model_fallback.validate()?;
             }
             if let Some(usage_script) = &meta.usage_script {
                 validate_usage_script(usage_script)?;

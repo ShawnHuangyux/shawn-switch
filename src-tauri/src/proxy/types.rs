@@ -181,13 +181,17 @@ pub struct AppProxyConfig {
     pub enabled: bool,
     /// 该 app 自动故障转移开关
     pub auto_failover_enabled: bool,
-    /// 最大重试次数
+    /// 最大重试次数。派生为「单个阶梯档位的 Provider 扫描宽度」。
     pub max_retries: u32,
-    /// 单个 Provider 内最多尝试的模型数（包含 primary）
-    pub max_model_attempts_per_provider: u32,
-    /// 单次请求最多执行的模型 fallback 次数
-    pub max_model_fallback_attempts_total: u32,
-    /// 超时是否触发同 Provider 内模型 fallback（默认关闭）
+    /// primary 之下最多下探几档模型；0 等价于关闭模型降级
+    pub max_ladder_depth: u32,
+    /// 单次客户端请求的尝试总数硬上限（含 primary 档）
+    pub max_total_attempts: u32,
+    /// 模型降级的全局挂钟预算（秒）；0 表示不限制
+    pub model_fallback_budget_seconds: u32,
+    /// app 级模型降级阶梯，对所有参与降级的 Provider 共用
+    pub model_fallback_ladder: crate::provider::ModelFallbackPolicy,
+    /// 超时是否触发模型降级（默认关闭）
     pub timeout_triggers_model_fallback: bool,
     /// 流式首字超时（秒）
     pub streaming_first_byte_timeout: u32,

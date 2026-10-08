@@ -22,44 +22,70 @@ fn insert_test_provider(db: &Database, id: &str, app_type: &str) {
 }
 
 #[tokio::test]
-async fn app_proxy_config_model_attempt_limits_roundtrip() {
+async fn app_proxy_config_model_ladder_roundtrips() {
+    use crate::provider::{ModelFallbackChain, ModelFallbackPolicy};
+
     let db = Database::memory().expect("memory database");
     let mut config = db
         .get_proxy_config_for_app("claude")
         .await
         .expect("read config");
-    assert_eq!(config.max_model_attempts_per_provider, 3);
-    assert_eq!(config.max_model_fallback_attempts_total, 3);
+    assert_eq!(config.max_ladder_depth, 2);
+    assert_eq!(config.max_total_attempts, 9);
+    assert_eq!(config.model_fallback_budget_seconds, 0);
+    assert_eq!(config.model_fallback_ladder, ModelFallbackPolicy::default());
     assert!(!config.timeout_triggers_model_fallback);
-    config.max_model_attempts_per_provider = 2;
-    config.max_model_fallback_attempts_total = 7;
+
+    config.max_ladder_depth = 1;
+    config.max_total_attempts = 5;
+    config.model_fallback_budget_seconds = 90;
     config.timeout_triggers_model_fallback = true;
+    config.model_fallback_ladder = ModelFallbackPolicy {
+        enabled: true,
+        chains: vec![ModelFallbackChain {
+            primary_model: "claude-haiku".to_string(),
+            fallback_models: vec!["claude-sonnet".to_string()],
+        }],
+    };
+    let expected_ladder = config.model_fallback_ladder.clone();
     db.update_proxy_config_for_app(config)
         .await
         .expect("update config");
+
     let stored = db
         .get_proxy_config_for_app("claude")
         .await
         .expect("read updated config");
-    assert_eq!(stored.max_model_attempts_per_provider, 2);
-    assert_eq!(stored.max_model_fallback_attempts_total, 7);
+    assert_eq!(stored.max_ladder_depth, 1);
+    assert_eq!(stored.max_total_attempts, 5);
+    assert_eq!(stored.model_fallback_budget_seconds, 90);
+    assert_eq!(stored.model_fallback_ladder, expected_ladder);
     assert!(stored.timeout_triggers_model_fallback);
 }
 
 #[tokio::test]
-async fn app_proxy_config_legacy_table_without_model_limits_uses_defaults() {
+async fn app_proxy_config_legacy_table_without_ladder_columns_uses_defaults() {
+    use crate::provider::ModelFallbackPolicy;
+
     let db = Database::memory().expect("memory database");
     {
         let conn = db.conn.lock().expect("lock database");
-        conn.execute_batch("ALTER TABLE proxy_config DROP COLUMN max_model_attempts_per_provider; ALTER TABLE proxy_config DROP COLUMN max_model_fallback_attempts_total;")
-            .expect("simulate legacy table");
+        conn.execute_batch(
+            "ALTER TABLE proxy_config DROP COLUMN max_ladder_depth;
+             ALTER TABLE proxy_config DROP COLUMN max_total_attempts;
+             ALTER TABLE proxy_config DROP COLUMN model_fallback_budget_seconds;
+             ALTER TABLE proxy_config DROP COLUMN model_fallback_ladder;",
+        )
+        .expect("simulate legacy table");
     }
     let config = db
         .get_proxy_config_for_app("claude")
         .await
         .expect("legacy table readable");
-    assert_eq!(config.max_model_attempts_per_provider, 3);
-    assert_eq!(config.max_model_fallback_attempts_total, 3);
+    assert_eq!(config.max_ladder_depth, 2);
+    assert_eq!(config.max_total_attempts, 9);
+    assert_eq!(config.model_fallback_budget_seconds, 0);
+    assert_eq!(config.model_fallback_ladder, ModelFallbackPolicy::default());
 }
 
 #[tokio::test]
@@ -359,7 +385,10 @@ fn disk_init_backs_up_v17_before_migrating_to_v18() {
     }
 
     let conn = db.conn.lock().expect("lock migrated db");
-    assert_eq!(Database::get_user_version(&conn).expect("version"), 18);
+    assert_eq!(
+        Database::get_user_version(&conn).expect("version"),
+        SCHEMA_VERSION
+    );
     assert_eq!(
         conn.query_row(
             "SELECT value FROM settings WHERE key = 'disk-sentinel'",
@@ -406,7 +435,7 @@ fn schema_migration_v17_to_v18_preserves_existing_rows_and_adds_model_health() {
 
     assert_eq!(
         Database::get_user_version(&conn).expect("read migrated version"),
-        18
+        SCHEMA_VERSION
     );
     assert_eq!(
         conn.query_row(

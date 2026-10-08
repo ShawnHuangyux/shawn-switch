@@ -117,6 +117,42 @@ impl CircuitBreaker {
         }
     }
 
+    /// 从持久化的健康度重建熔断器。
+    ///
+    /// 进程内的熔断状态本来只活在内存里，重启即清零。但按模型的额度限制大多按天
+    /// 重置——不重建的话，用户每次重启都要把当天已经打死的模型重新撞一遍，而
+    /// 广度优先扫描会把这个浪费乘以供应商数量。
+    ///
+    /// 只设置 `Open` 起始状态与"上次打开时间"，冷却是否已过交给
+    /// `allow_request` 原有的 Open → HalfOpen 逻辑判断，不在这里重复实现。
+    /// 没有失败时间戳时保守地保持 Closed：宁可多撞一次，也不要把一个可能已经
+    /// 恢复的模型无限期关在门外。
+    pub async fn restored(
+        config: CircuitBreakerConfig,
+        consecutive_failures: u32,
+        since_last_failure: Option<std::time::Duration>,
+    ) -> Self {
+        let breaker = Self::new(config);
+        if consecutive_failures == 0 {
+            return breaker;
+        }
+        breaker
+            .consecutive_failures
+            .store(consecutive_failures, Ordering::Relaxed);
+
+        let threshold = breaker.config.read().await.failure_threshold;
+        let Some(elapsed) = since_last_failure else {
+            return breaker;
+        };
+        if consecutive_failures >= threshold {
+            if let Some(opened_at) = Instant::now().checked_sub(elapsed) {
+                *breaker.state.write().await = CircuitState::Open;
+                *breaker.last_opened_at.write().await = Some(opened_at);
+            }
+        }
+        breaker
+    }
+
     /// 更新熔断器配置（热更新，不重置状态）
     pub async fn update_config(&self, new_config: CircuitBreakerConfig) {
         *self.config.write().await = new_config;

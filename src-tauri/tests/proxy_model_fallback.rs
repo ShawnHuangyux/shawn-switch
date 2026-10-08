@@ -79,13 +79,8 @@ async fn spawn_mock(
     }
 }
 
-fn provider(
-    id: &str,
-    sort_index: usize,
-    base_url: &str,
-    primary: &str,
-    fallbacks: &[&str],
-) -> Provider {
+/// 降级链已升为 app 级全局阶梯，Provider 侧只声明是否参与。
+fn provider(id: &str, sort_index: usize, base_url: &str, primary: &str) -> Provider {
     let mut provider = Provider::with_id(
         id.to_string(),
         id.to_string(),
@@ -101,50 +96,44 @@ fn provider(
     provider.sort_index = Some(sort_index);
     provider.in_failover_queue = true;
     provider.meta = Some(ProviderMeta {
-        model_fallback: Some(
-            serde_json::from_value(json!({
-                "enabled": true,
-                "chains": [{
-                    "primaryModel": primary,
-                    "fallbackModels": fallbacks
-                }]
-            }))
-            .expect("valid model fallback policy"),
-        ),
+        model_fallback_enabled: Some(true),
         ..ProviderMeta::default()
     });
     provider
 }
 
-async fn start_proxy(db: Arc<Database>) -> (ProxyService, u16) {
-    start_proxy_for_app_with_model_limits(db, "claude", 3, 3).await
+/// 构造 app 级全局阶梯。
+fn ladder(chains: &[(&str, &[&str])]) -> cc_switch_lib::ModelFallbackPolicy {
+    serde_json::from_value(json!({
+        "enabled": !chains.is_empty(),
+        "chains": chains
+            .iter()
+            .map(|(primary, fallbacks)| json!({
+                "primaryModel": primary,
+                "fallbackModels": fallbacks,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+    .expect("valid model fallback ladder")
 }
 
-async fn start_proxy_for_app(db: Arc<Database>, app_type: &str) -> (ProxyService, u16) {
-    start_proxy_for_app_with_model_limits(db, app_type, 3, 3).await
+async fn start_proxy(db: Arc<Database>, chains: &[(&str, &[&str])]) -> (ProxyService, u16) {
+    start_proxy_for_app(db, "claude", chains).await
 }
 
-async fn start_proxy_for_app_with_model_limits(
+async fn start_proxy_for_app(
     db: Arc<Database>,
     app_type: &str,
-    max_model_attempts_per_provider: u32,
-    max_model_fallback_attempts_total: u32,
+    chains: &[(&str, &[&str])],
 ) -> (ProxyService, u16) {
-    start_proxy_for_app_with_options(
-        db,
-        app_type,
-        max_model_attempts_per_provider,
-        max_model_fallback_attempts_total,
-        true,
-    )
-    .await
+    start_proxy_for_app_with_options(db, app_type, chains, 2, true).await
 }
 
 async fn start_proxy_for_app_with_options(
     db: Arc<Database>,
     app_type: &str,
-    max_model_attempts_per_provider: u32,
-    max_model_fallback_attempts_total: u32,
+    chains: &[(&str, &[&str])],
+    max_ladder_depth: u32,
     auto_failover_enabled: bool,
 ) -> (ProxyService, u16) {
     let mut global = db
@@ -164,8 +153,9 @@ async fn start_proxy_for_app_with_options(
         .expect("read app proxy config");
     app.auto_failover_enabled = auto_failover_enabled;
     app.max_retries = 3;
-    app.max_model_attempts_per_provider = max_model_attempts_per_provider;
-    app.max_model_fallback_attempts_total = max_model_fallback_attempts_total;
+    app.max_ladder_depth = max_ladder_depth;
+    app.max_total_attempts = 9;
+    app.model_fallback_ladder = ladder(chains);
     app.non_streaming_timeout = 10;
     app.streaming_first_byte_timeout = 2;
     db.update_proxy_config_for_app(app)
@@ -307,17 +297,15 @@ fn success(model: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn per_provider_model_attempt_limit_one_disables_model_fallback() {
+async fn zero_ladder_depth_disables_model_fallback() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let p1 = spawn_mock("p1", captured.clone(), |_| model_error()).await;
     let db = Arc::new(Database::memory().expect("memory database"));
-    db.save_provider(
-        "claude",
-        &provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
-    )
-    .expect("save provider");
+    db.save_provider("claude", &provider("p1", 1, &p1.base_url, "p1-m1"))
+        .expect("save provider");
     db.set_current_provider("claude", "p1").expect("select p1");
-    let (proxy, port) = start_proxy_for_app_with_model_limits(db, "claude", 1, 3).await;
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db, "claude", &[("p1-m1", &["p1-m2"])], 0, true).await;
     let response = send_request(port).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     proxy.stop().await.expect("stop test proxy");
@@ -330,8 +318,9 @@ async fn per_provider_model_attempt_limit_one_disables_model_fallback() {
     );
 }
 
+/// 只有一家 Provider 时，模型主序退化为在这一家里逐档下探。
 #[tokio::test]
-async fn p1_primary_falls_back_to_p1_second_model() {
+async fn single_provider_descends_the_ladder_in_place() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let p1 = spawn_mock("p1", captured.clone(), |model| match model {
         "p1-m1" => model_error(),
@@ -339,18 +328,12 @@ async fn p1_primary_falls_back_to_p1_second_model() {
         other => panic!("unexpected p1 model: {other}"),
     })
     .await;
-    let p2 = spawn_mock("p2", captured.clone(), success).await;
     let db = Arc::new(Database::memory().expect("memory database"));
-    for provider in [
-        provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
-        provider("p2", 2, &p2.base_url, "p2-m1", &[]),
-    ] {
-        db.save_provider("claude", &provider)
-            .expect("save provider");
-    }
+    db.save_provider("claude", &provider("p1", 1, &p1.base_url, "p1-m1"))
+        .expect("save provider");
     db.set_current_provider("claude", "p1").expect("select p1");
 
-    let (proxy, port) = start_proxy(db).await;
+    let (proxy, port) = start_proxy(db, &[("p1-m1", &["p1-m2"])]).await;
     let response = send_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     proxy.stop().await.expect("stop test proxy");
@@ -369,26 +352,28 @@ async fn p1_primary_falls_back_to_p1_second_model() {
     );
 }
 
+/// 广度优先的核心断言：primary 在 p1 失败后先去 **p2 的 primary**，
+/// 而不是在 p1 内部先降级到更差的模型。
 #[tokio::test]
-async fn exhausted_p1_chain_starts_p2_with_its_own_primary_model() {
+async fn model_error_sweeps_the_next_provider_before_descending() {
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let p1 = spawn_mock("p1", captured.clone(), |_| model_error()).await;
-    let p2 = spawn_mock("p2", captured.clone(), |model| match model {
-        "p2-m1" => success(model),
-        other => panic!("p2 must start from its own primary, got {other}"),
+    let p1 = spawn_mock("p1", captured.clone(), |model| match model {
+        "p1-m1" => model_error(),
+        other => panic!("p1 must not be asked for {other} before p2's primary"),
     })
     .await;
+    let p2 = spawn_mock("p2", captured.clone(), success).await;
     let db = Arc::new(Database::memory().expect("memory database"));
     for provider in [
-        provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
-        provider("p2", 2, &p2.base_url, "p2-m1", &["p2-m2"]),
+        provider("p1", 1, &p1.base_url, "p1-m1"),
+        provider("p2", 2, &p2.base_url, "p2-m1"),
     ] {
         db.save_provider("claude", &provider)
             .expect("save provider");
     }
     db.set_current_provider("claude", "p1").expect("select p1");
 
-    let (proxy, port) = start_proxy(db).await;
+    let (proxy, port) = start_proxy(db, &[("p1-m1", &["p1-m2"])]).await;
     let response = send_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     proxy.stop().await.expect("stop test proxy");
@@ -398,10 +383,6 @@ async fn exhausted_p1_chain_starts_p2_with_its_own_primary_model() {
             CapturedAttempt {
                 provider: "p1".into(),
                 model: "p1-m1".into()
-            },
-            CapturedAttempt {
-                provider: "p1".into(),
-                model: "p1-m2".into()
             },
             CapturedAttempt {
                 provider: "p2".into(),
@@ -411,8 +392,56 @@ async fn exhausted_p1_chain_starts_p2_with_its_own_primary_model() {
     );
 }
 
+/// 整档 Provider 都对同一个模型报模型级错误后，才下探到阶梯的下一档。
 #[tokio::test]
-async fn provider_error_skips_remaining_p1_models() {
+async fn ladder_descends_only_after_every_provider_rejected_the_model() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let p1 = spawn_mock("p1", captured.clone(), |model| match model {
+        "p1-m1" => model_error(),
+        "shared-m2" => success(model),
+        other => panic!("unexpected p1 model: {other}"),
+    })
+    .await;
+    let p2 = spawn_mock("p2", captured.clone(), |model| match model {
+        "p1-m1" => model_error(),
+        other => panic!("unexpected p2 model: {other}"),
+    })
+    .await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    for provider in [
+        provider("p1", 1, &p1.base_url, "p1-m1"),
+        provider("p2", 2, &p2.base_url, "p1-m1"),
+    ] {
+        db.save_provider("claude", &provider)
+            .expect("save provider");
+    }
+    db.set_current_provider("claude", "p1").expect("select p1");
+
+    let (proxy, port) = start_proxy(db, &[("p1-m1", &["shared-m2"])]).await;
+    let response = send_request(port).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    proxy.stop().await.expect("stop test proxy");
+    assert_eq!(
+        *captured.lock().await,
+        vec![
+            CapturedAttempt {
+                provider: "p1".into(),
+                model: "p1-m1".into()
+            },
+            CapturedAttempt {
+                provider: "p2".into(),
+                model: "p1-m1".into()
+            },
+            CapturedAttempt {
+                provider: "p1".into(),
+                model: "shared-m2".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn provider_error_moves_to_the_next_provider_in_the_same_tier() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let p1 = spawn_mock("p1", captured.clone(), |_| {
         (
@@ -424,15 +453,15 @@ async fn provider_error_skips_remaining_p1_models() {
     let p2 = spawn_mock("p2", captured.clone(), success).await;
     let db = Arc::new(Database::memory().expect("memory database"));
     for provider in [
-        provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
-        provider("p2", 2, &p2.base_url, "p2-m1", &[]),
+        provider("p1", 1, &p1.base_url, "p1-m1"),
+        provider("p2", 2, &p2.base_url, "p2-m1"),
     ] {
         db.save_provider("claude", &provider)
             .expect("save provider");
     }
     db.set_current_provider("claude", "p1").expect("select p1");
 
-    let (proxy, port) = start_proxy(db).await;
+    let (proxy, port) = start_proxy(db, &[("p1-m1", &["p1-m2"])]).await;
     let response = send_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     proxy.stop().await.expect("stop test proxy");
@@ -458,15 +487,15 @@ async fn exhausted_model_chain_does_not_mark_provider_unhealthy() {
     let p2 = spawn_mock("p2", captured.clone(), success).await;
     let db = Arc::new(Database::memory().expect("memory database"));
     for provider in [
-        provider("p1", 1, &p1.base_url, "p1-m1", &["p1-m2"]),
-        provider("p2", 2, &p2.base_url, "p2-m1", &[]),
+        provider("p1", 1, &p1.base_url, "p1-m1"),
+        provider("p2", 2, &p2.base_url, "p2-m1"),
     ] {
         db.save_provider("claude", &provider)
             .expect("save provider");
     }
     db.set_current_provider("claude", "p1").expect("select p1");
 
-    let (proxy, port) = start_proxy(db.clone()).await;
+    let (proxy, port) = start_proxy(db.clone(), &[("p1-m1", &["p1-m2"])]).await;
     let response = send_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -482,16 +511,14 @@ async fn exhausted_model_chain_does_not_mark_provider_unhealthy() {
     assert!(health.last_failure_at.is_none());
 
     proxy.stop().await.expect("stop test proxy");
+    // 广度优先：p1 的模型级错误直接把请求交给 p2 的 primary，
+    // 根本没走到 p1-m2 这一档。
     assert_eq!(
         *captured.lock().await,
         vec![
             CapturedAttempt {
                 provider: "p1".into(),
                 model: "p1-m1".into()
-            },
-            CapturedAttempt {
-                provider: "p1".into(),
-                model: "p1-m2".into()
             },
             CapturedAttempt {
                 provider: "p2".into(),
@@ -528,16 +555,7 @@ async fn codex_fallback_not_in_catalog_is_restored_after_transform() {
     provider.in_failover_queue = true;
     provider.meta = Some(ProviderMeta {
         api_format: Some("anthropic".to_string()),
-        model_fallback: Some(
-            serde_json::from_value(json!({
-                "enabled": true,
-                "chains": [{
-                    "primaryModel": "catalog-primary",
-                    "fallbackModels": ["fallback-outside-catalog"]
-                }]
-            }))
-            .expect("valid Codex model fallback policy"),
-        ),
+        model_fallback_enabled: Some(true),
         ..ProviderMeta::default()
     });
 
@@ -547,7 +565,12 @@ async fn codex_fallback_not_in_catalog_is_restored_after_transform() {
     db.set_current_provider("codex", "codex-p1")
         .expect("select Codex provider");
 
-    let (proxy, port) = start_proxy_for_app(db, "codex").await;
+    let (proxy, port) = start_proxy_for_app(
+        db,
+        "codex",
+        &[("catalog-primary", &["fallback-outside-catalog"])],
+    )
+    .await;
     let response = send_codex_request(port, "catalog-primary").await;
     assert_eq!(response.status(), StatusCode::OK);
     proxy.stop().await.expect("stop test proxy");
@@ -575,13 +598,13 @@ async fn anthropic_200_sse_not_found_falls_back_to_next_model() {
     let db = Arc::new(Database::memory().expect("memory database"));
     db.save_provider(
         "claude",
-        &provider("sse", 1, &upstream.base_url, "bad-model", &["good-model"]),
+        &provider("sse", 1, &upstream.base_url, "bad-model"),
     )
     .expect("save provider");
     db.set_current_provider("claude", "sse")
         .expect("select provider");
 
-    let (proxy, port) = start_proxy(db).await;
+    let (proxy, port) = start_proxy(db, &[("bad-model", &["good-model"])]).await;
     let response = send_streaming_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("read successful stream");
@@ -609,13 +632,15 @@ async fn anthropic_model_fallback_primes_sse_when_auto_failover_is_disabled() {
     let db = Arc::new(Database::memory().expect("memory database"));
     db.save_provider(
         "claude",
-        &provider("sse", 1, &upstream.base_url, "bad-model", &["good-model"]),
+        &provider("sse", 1, &upstream.base_url, "bad-model"),
     )
     .expect("save provider");
     db.set_current_provider("claude", "sse")
         .expect("select provider");
 
-    let (proxy, port) = start_proxy_for_app_with_options(db, "claude", 3, 3, false).await;
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db, "claude", &[("bad-model", &["good-model"])], 2, false)
+            .await;
     let response = send_streaming_request(port).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("read successful stream");
@@ -643,13 +668,13 @@ async fn anthropic_200_sse_unknown_error_remains_bad_gateway() {
     let db = Arc::new(Database::memory().expect("memory database"));
     db.save_provider(
         "claude",
-        &provider("sse", 1, &upstream.base_url, "bad-model", &["unused-model"]),
+        &provider("sse", 1, &upstream.base_url, "bad-model"),
     )
     .expect("save provider");
     db.set_current_provider("claude", "sse")
         .expect("select provider");
 
-    let (proxy, port) = start_proxy(db).await;
+    let (proxy, port) = start_proxy(db, &[("bad-model", &["unused-model"])]).await;
     let response = send_streaming_request(port).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     proxy.stop().await.expect("stop test proxy");

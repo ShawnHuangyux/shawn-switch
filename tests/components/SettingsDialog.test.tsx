@@ -133,6 +133,9 @@ vi.mock("@/hooks/useImportExport", () => ({
 vi.mock("@/lib/api", () => ({
   settingsApi: {
     restart: vi.fn().mockResolvedValue(true),
+    listCodexAuthBackups: vi.fn().mockResolvedValue([]),
+    restoreCodexAuthBackup: vi.fn().mockResolvedValue(undefined),
+    hasCodexUnifyHistoryBackup: vi.fn().mockResolvedValue(false),
   },
 }));
 

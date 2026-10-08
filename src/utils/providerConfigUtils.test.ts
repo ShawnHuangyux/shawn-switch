@@ -164,7 +164,10 @@ name = "Example"
 
   it("replaces empty-string and single-quoted model lines", () => {
     const emptyModel = `model_provider = "custom"\nmodel = ""\n`;
-    expect(extractCodexModelName(emptyModel)).toBe("");
+    // 空串等同于"没配模型"，与后端 `codex_provider_upstream_model` 的
+    // `.filter(|m| !m.is_empty())` 一致；调用方本来也都是 `|| ""` 或按假值过滤，
+    // 区分 "" 和 undefined 没有任何消费方。
+    expect(extractCodexModelName(emptyModel)).toBeUndefined();
     const replaced = setCodexModelName(emptyModel, "gpt-5.6");
     expect(
       replaced.split("\n").filter((line) => line.startsWith("model = ")),

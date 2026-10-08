@@ -72,6 +72,29 @@ export function parseGrokBuildConfig(
   }
 }
 
+/**
+ * Grok 原生 TOML 声明的上游模型，严格版：形状对不上就返回 undefined。
+ *
+ * 与 `parseGrokBuildConfig` 的区别是不兜底。调用方需要区分「这压根不是 Grok
+ * 形状的配置」和「是 Grok 形状、只是用了默认模型」——兜底成 grok-4.5 会让前者
+ * 凭空报出一个并不存在的出站模型。镜像后端 `grok_config::extract_model_config`。
+ */
+export function extractGrokUpstreamModel(
+  configToml: string | undefined,
+): string | undefined {
+  if (!configToml?.trim()) return undefined;
+
+  try {
+    const root = asRecord(parseToml(configToml));
+    const defaultModel = asString(asRecord(root?.models)?.default).trim();
+    if (!defaultModel) return undefined;
+    const selected = asRecord(asRecord(root?.model)?.[defaultModel]);
+    return asString(selected?.model).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function buildGrokBuildConfig(values: GrokBuildConfigValues): string {
   return updateGrokBuildConfig(undefined, values);
 }

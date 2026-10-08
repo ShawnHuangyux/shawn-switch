@@ -71,6 +71,12 @@ export const handlers = [
 
   http.post(`${TAURI_ENDPOINT}/update_tray_menu`, () => success(true)),
 
+  // 供应商表单和卡片都会查 app 级代理配置（模型降级阶梯）；
+  // 默认给一个"阶梯关闭"的中性配置，避免每个表单测试都刷未处理请求告警。
+  http.post(`${TAURI_ENDPOINT}/get_proxy_config_for_app`, () =>
+    success({ modelFallbackLadder: { enabled: false, chains: [] } }),
+  ),
+
   http.post(`${TAURI_ENDPOINT}/get_opencode_live_provider_ids`, () =>
     success(getLiveProviderIds("opencode")),
   ),

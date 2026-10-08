@@ -58,7 +58,9 @@ pub use mcp::{
     sync_single_server_to_gemini, sync_single_server_to_grokbuild,
 };
 pub use prompt::Prompt;
-pub use provider::{Provider, ProviderMeta};
+pub use provider::{ModelFallbackChain, ModelFallbackPolicy, Provider, ProviderMeta};
+// 命令签名里就有这个类型，集成测试要构造它。
+pub use proxy::types::AppProxyConfig;
 pub use services::{
     profile::{ProfilePayload, ProfileScope, ProfileService},
     provider::reapply_current_codex_official_live,
@@ -656,6 +658,22 @@ pub fn run() {
             // ============================================================
             // 按表独立判断的导入逻辑（各类数据独立检查，互不影响）
             // ============================================================
+
+            // 0. 提升 Codex「切换时保留官方登录」的默认值（一次性、同步）。
+            //
+            // 必须早于下面任何会写 Live 配置的步骤（1.5 的 import/seed、
+            // 以及后续的代理接管恢复）：这个开关决定切到第三方时第三方 key
+            // 是写进 ~/.codex/auth.json（会销毁 ChatGPT 订阅登录）还是写进
+            // config.toml 的 experimental_bearer_token。晚一步提升就等于
+            // 又放过一次覆盖窗口。
+            match crate::settings::maybe_migrate_preserve_codex_official_auth_default() {
+                Ok(true) => log::info!(
+                    "✓ 已将「切换供应商时保留 Codex 官方登录」提升为开启（一次性迁移）"
+                ),
+                Ok(false) => {}
+                Err(e) => log::warn!("✗ 提升 Codex 官方登录保留默认值失败: {e}"),
+            }
+
 
             // 1. 初始化默认 Skills 仓库（已有内置检查：表非空则跳过）
             match app_state.db.init_default_skill_repos() {
@@ -1397,6 +1415,8 @@ pub fn run() {
             commands::save_settings,
             commands::has_codex_unify_history_backup,
             commands::restore_codex_unified_history,
+            commands::list_codex_auth_backups,
+            commands::restore_codex_auth_backup,
             commands::get_rectifier_config,
             commands::set_rectifier_config,
             commands::get_optimizer_config,
@@ -1739,6 +1759,7 @@ pub fn run() {
                 //     与所有 Tauri 应用默认重启路径的行为一致，无需额外等待
                 ExitRequestAction::DeferToTauriRestart => {
                     log::info!("收到重启请求 (code={code:?})，交由 Tauri 默认重启流程 re-exec");
+                    RESTART_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 // 其它 Some(_)：用户主动调用 app.exit() 退出（如托盘菜单"退出"），
@@ -1766,6 +1787,30 @@ pub fn run() {
                 // 使用 std::process::exit 避免再次触发 ExitRequested
                 std::process::exit(0);
             });
+            return;
+        }
+
+        // `RunEvent::Exit` 兜底：并非所有退出都会先经过 `ExitRequested`。
+        // Tauri 只在 `app.exit()` 和「最后一个窗口被销毁」时发 `ExitRequested`；
+        // macOS 的 ⌘Q / Dock 退出 / 注销走的是 AppKit `terminate:`
+        // → tao `applicationWillTerminate` → `Event::LoopDestroyed`
+        // → `RunEvent::Exit`，完全绕开上面那段清理。没有这段兜底，Codex 的
+        // config.toml 会一直停在本地代理接管态，直到下次启动自愈。
+        //
+        // 这里刻意只做 Live 恢复，不碰窗口状态：window-state 插件也挂在
+        // `RunEvent::Exit` 上并持有自己的锁，跨线程去碰它正是 #3998 死锁的成因
+        // （见上面重启分支的注释）。文件与数据库 IO 没有主线程依赖，可以安全
+        // 在这里同步跑完。
+        if matches!(event, RunEvent::Exit) {
+            if RESTART_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst) {
+                log::debug!("重启流程退出，跳过 Live 恢复兜底");
+            } else {
+                log::info!("事件循环结束（未经主动退出请求），执行 Live 恢复兜底");
+                let app_handle = app_handle.clone();
+                tauri::async_runtime::block_on(async move {
+                    cleanup_before_exit(&app_handle).await;
+                });
+            }
             return;
         }
 
@@ -2217,6 +2262,13 @@ enum ExitRequestAction {
     /// 其它 `Some(_)`：用户主动退出（托盘「退出」等），执行完整异步清理后结束进程。
     CleanupAndExit,
 }
+
+/// 走 Tauri 默认重启流程时置位，供 `RunEvent::Exit` 兜底跳过清理。
+///
+/// 重启路径上 Live 无需恢复：新实例起来会立刻重新接管。在这里做恢复不但多余，
+/// 还会和正在启动的新实例抢同一批文件。
+static RESTART_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn classify_exit_request(code: Option<i32>) -> ExitRequestAction {
     match code {

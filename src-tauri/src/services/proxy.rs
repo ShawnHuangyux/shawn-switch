@@ -103,6 +103,8 @@ struct CodexAuthFileTransaction {
 
 impl CodexAuthFileTransaction {
     fn begin(expected: &CodexAuthFileSnapshot) -> Result<Self, String> {
+        // 事务的写与删两条路都从这里进；先归档，回滚失败时用户仍有退路。
+        crate::codex_config::backup_codex_live_auth_if_valuable();
         let path = crate::codex_config::get_codex_auth_path();
         let mut transaction = Self {
             path: path.clone(),
@@ -3615,6 +3617,117 @@ impl ProxyService {
         auth.get("OPENAI_API_KEY").and_then(|v| v.as_str()) == Some(PROXY_TOKEN_PLACEHOLDER)
     }
 
+    /// 接管官方直通时，若 live `auth.json` 已经不含登录凭据，就用数据库里
+    /// 官方卡保存的那份把它写回去。
+    ///
+    /// 官方直通分支本身只写 `config.toml`，靠 `requires_openai_auth = true`
+    /// 让 Codex 自带原生登录 —— 这个前提是「live 还留着登录」。一旦更早的
+    /// 某次操作把 `auth.json` 覆盖成第三方形状或删掉，接管就会一直建立在
+    /// 一个不存在的登录上，用户表现为「选着官方却没有订阅账号」。数据库里
+    /// 那份是仅存的另一份副本，这里是唯一能把它送回磁盘的地方。
+    ///
+    /// 用 CAS 事务写入：Codex 若在此期间自己重建了 auth.json，那一代更新，
+    /// 不覆盖。同样地，快照比 live 旧时不写（见
+    /// `codex_auth_write_would_regress_live_login`）。
+    ///
+    /// `auth.json` 整个不存在时**不**自愈：那是 `codex logout` 的形状，
+    /// 复活它等于撤销用户的主动登出。
+    ///
+    /// 返回是否实际写回。
+    fn heal_missing_codex_official_live_auth(db_auth: &Value) -> Result<bool, String> {
+        if !crate::codex_config::codex_auth_has_credential_login_material(db_auth) {
+            return Ok(false);
+        }
+
+        let snapshot = CodexAuthFileSnapshot::capture()?;
+        // 文件整个不在 = 用户自己 `codex logout` 了，尊重它。只有「文件还在、
+        // 却已经不含登录凭据」才是被第三方 key 覆盖出来的状态 —— logout 删文件，
+        // 不会留下这种残骸，所以这个形状能安全地归因给 cc-switch 自己。
+        let Some(live_auth) = snapshot.value()? else {
+            return Ok(false);
+        };
+        if crate::codex_config::codex_auth_has_credential_login_material(&live_auth) {
+            return Ok(false);
+        }
+
+        if crate::codex_config::codex_auth_write_would_regress_live_login(db_auth) {
+            return Ok(false);
+        }
+
+        let replacement = serde_json::to_vec_pretty(db_auth)
+            .map_err(|error| format!("序列化 Codex auth 失败: {error}"))?;
+        let mut transaction = CodexAuthFileTransaction::begin(&snapshot)?;
+        if let Err(error) = transaction.install(Some(replacement)) {
+            return match transaction.rollback() {
+                Ok(()) => Err(error),
+                Err(rollback_error) => {
+                    Err(format!("{error}; 回滚 Codex auth 失败: {rollback_error}"))
+                }
+            };
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// 把 Codex CLI 自行刷新出的官方登录代回写数据库，让存档保鲜。
+    ///
+    /// 数据库里那份官方 auth 是某一时刻的快照，只有非接管切换的回填会刷新它。
+    /// 长期开着接管的用户，快照会一路陈旧下去 —— 等到真的需要靠它恢复登录时，
+    /// token 早已过期。这里补上接管期间的回写。
+    ///
+    /// 严格限定为「更新已存在的同账号副本」：绝不给本来 auth 为空的官方行
+    /// 凭空写入凭据。官方行保持无凭据是
+    /// `clear_stale_codex_live_auth_after_official_switch` 的安全前提
+    /// （见 `sync_live_config_to_provider` 对官方行的提前返回），不能破坏。
+    ///
+    /// 返回是否实际回写。
+    fn refresh_codex_official_db_auth_from_live(&self, provider_id: &str) -> Result<bool, String> {
+        let Ok(Some(mut row)) = self.db.get_provider_by_id(provider_id, "codex") else {
+            return Ok(false);
+        };
+        if !crate::proxy::providers::is_codex_official_provider(&row) {
+            return Ok(false);
+        }
+
+        let Some((db_account, db_time)) = row
+            .settings_config
+            .get("auth")
+            .and_then(crate::codex_config::codex_chatgpt_auth_generation)
+        else {
+            // 行里本来就没有 ChatGPT 登录副本 —— 不新建。
+            return Ok(false);
+        };
+
+        let Some(live_auth) = CodexAuthFileSnapshot::capture()?.value()? else {
+            return Ok(false);
+        };
+        let Some((live_account, live_time)) =
+            crate::codex_config::codex_chatgpt_auth_generation(&live_auth)
+        else {
+            return Ok(false);
+        };
+        if live_account != db_account {
+            return Ok(false);
+        }
+        let live_is_newer = match (db_time, live_time) {
+            (Some(db_time), Some(live_time)) => live_time > db_time,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if !live_is_newer {
+            return Ok(false);
+        }
+
+        let Some(root) = row.settings_config.as_object_mut() else {
+            return Ok(false);
+        };
+        root.insert("auth".to_string(), live_auth);
+        self.db
+            .update_provider_settings_config("codex", provider_id, &row.settings_config)
+            .map_err(|error| format!("回写 Codex 官方登录到数据库失败: {error}"))?;
+        Ok(true)
+    }
+
     fn write_codex_takeover_live_for_provider(
         &self,
         config: &Value,
@@ -3662,6 +3775,33 @@ impl ProxyService {
                     .map_err(|e| format!("记录 Codex 托管认证标记失败: {e}"))?;
                 return Ok(());
             }
+            if official_passthrough {
+                if let Some(db_auth) = config.get("auth") {
+                    match Self::heal_missing_codex_official_live_auth(db_auth) {
+                        Ok(true) => log::info!(
+                            "Codex 接管：live auth.json 缺登录凭据，已从供应商存档写回官方登录"
+                        ),
+                        Ok(false) => {}
+                        // 自愈失败不该挡住接管：接管本身不依赖它，
+                        // 记一条警告让用户可追溯即可。
+                        Err(error) => {
+                            log::warn!("Codex 接管：写回官方登录失败: {error}")
+                        }
+                    }
+                }
+                // 反方向：CLI 已经刷新出更新的一代时，把存档同步到最新，
+                // 免得存档一路陈旧到需要它时已经过期。
+                if let Some(provider) = provider {
+                    match self.refresh_codex_official_db_auth_from_live(&provider.id) {
+                        Ok(true) => {
+                            log::info!("Codex 接管：已将 CLI 刷新出的官方登录回写数据库存档")
+                        }
+                        Ok(false) => {}
+                        Err(error) => log::warn!("Codex 接管：回写官方登录存档失败: {error}"),
+                    }
+                }
+            }
+
             let live_config = if official_passthrough {
                 prepared_config
             } else {
@@ -3746,8 +3886,49 @@ impl ProxyService {
             }
         };
 
+        // An empty backup `auth` means "this provider keeps no credential in
+        // auth.json" and is normally honoured as an exact-generation deletion
+        // (Codex resolves `{}` to token-less ChatGPT mode and errors at
+        // bootstrap, while a missing file yields its login screen). But
+        // deletion must rest on positive evidence that the live file is only
+        // third-party residue — never on the mere absence of credentials we
+        // happen to recognise. A live auth.json in any other shape (metadata
+        // left after a login we cannot classify, or a credential field a newer
+        // Codex introduced) is the user's login until proven otherwise, so it
+        // is left alone and only config.toml is rewritten.
+        let delete_live_auth_requested = expected_auth.is_some()
+            && auth.is_some_and(|auth| auth.as_object().is_some_and(Map::is_empty));
+        let delete_live_auth_allowed = if delete_live_auth_requested {
+            let live_auth = expected_auth
+                .expect("delete_live_auth_requested implies expected_auth")
+                .value()?;
+            match live_auth.as_ref() {
+                // Nothing on disk: the transaction is a no-op either way.
+                None => true,
+                Some(live_auth) => {
+                    let allowed = crate::codex_config::codex_live_auth_is_stale_third_party_residue(
+                        live_auth,
+                    );
+                    if !allowed {
+                        log::info!(
+                            "Codex 恢复：备份要求清空 auth，但 live auth.json 不是第三方残留形状，保留文件仅恢复 config"
+                        );
+                    }
+                    allowed
+                }
+            }
+        } else {
+            false
+        };
+
         let write_result = if let (Some(expected_auth), Some(auth)) = (expected_auth, auth) {
             (|| -> Result<(), String> {
+                if delete_live_auth_requested && !delete_live_auth_allowed {
+                    return prepared_cfg.as_deref().map_or(Ok(()), |cfg| {
+                        crate::config::write_text_file(&get_codex_config_path(), cfg)
+                            .map_err(|error| format!("写入 Codex config 失败: {error}"))
+                    });
+                }
                 let replacement = if auth.as_object().is_some_and(Map::is_empty) {
                     None
                 } else {
@@ -8941,6 +9122,265 @@ requires_openai_auth = true
         assert!(
             !crate::codex_config::get_codex_auth_path().exists(),
             "empty-auth restore must delete auth.json rather than write an empty one"
+        );
+    }
+
+    fn write_settings_json(value: &Value) {
+        let path = crate::config::get_home_dir()
+            .join(".cc-switch")
+            .join("settings.json");
+        std::fs::create_dir_all(path.parent().expect("settings parent"))
+            .expect("create settings dir");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(value).expect("serialize"),
+        )
+        .expect("write settings.json");
+    }
+
+    fn read_settings_json() -> Value {
+        let path = crate::config::get_home_dir()
+            .join(".cc-switch")
+            .join("settings.json");
+        crate::config::read_json_file(&path).expect("read settings.json")
+    }
+
+    /// 老配置里 `preserveCodexOfficialAuthOnSwitch` 已被显式写成 false，
+    /// 改 serde 默认值对它无效，必须由一次性迁移提升；提升后写下标记，
+    /// 用户之后手动关掉的意愿必须被尊重（迁移不得再次提升）。
+    #[test]
+    #[serial]
+    fn preserve_codex_official_auth_default_migration_raises_once_then_respects_user() {
+        let _home = TempHome::new();
+        write_settings_json(&json!({ "preserveCodexOfficialAuthOnSwitch": false }));
+        crate::settings::reload_settings().expect("reload settings");
+
+        let raised = crate::settings::maybe_migrate_preserve_codex_official_auth_default()
+            .expect("migration must not fail");
+        assert!(raised, "显式 false 必须被提升一次");
+        assert!(crate::settings::preserve_codex_official_auth_on_switch());
+        assert!(
+            read_settings_json()
+                .pointer("/localMigrations/codexPreserveOfficialAuthDefaultV1")
+                .is_some(),
+            "提升后必须写下迁移标记"
+        );
+
+        // 用户随后手动关闭：迁移已完成，不得再次提升。
+        let mut settings = crate::settings::get_settings();
+        settings.preserve_codex_official_auth_on_switch = false;
+        crate::settings::update_settings(settings).expect("user turns it back off");
+
+        let raised_again = crate::settings::maybe_migrate_preserve_codex_official_auth_default()
+            .expect("migration must not fail");
+        assert!(!raised_again, "迁移只跑一次");
+        assert!(
+            !crate::settings::preserve_codex_official_auth_on_switch(),
+            "用户手动关闭的意愿必须被尊重"
+        );
+    }
+
+    fn chatgpt_auth_bundle(account_id: &str, access_token: &str, last_refresh: &str) -> Value {
+        json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": format!("id-{access_token}"),
+                "access_token": access_token,
+                "refresh_token": format!("refresh-{access_token}"),
+                "account_id": account_id
+            },
+            "last_refresh": last_refresh
+        })
+    }
+
+    /// live `auth.json` 被写成第三方形状后，官方卡的登录只剩数据库那一份。
+    /// 接管官方直通时必须把它写回磁盘，否则用户「选着官方却没有订阅账号」。
+    #[test]
+    #[serial]
+    fn codex_official_heal_restores_login_over_third_party_residue() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        std::fs::create_dir_all(crate::codex_config::get_codex_config_dir())
+            .expect("create codex dir");
+
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        crate::config::write_json_file(&auth_path, &json!({ "OPENAI_API_KEY": "sk-third-party" }))
+            .expect("seed third-party residue");
+
+        let db_auth = chatgpt_auth_bundle("acct-1", "access-1", "2026-08-27T07:01:03Z");
+        let healed = ProxyService::heal_missing_codex_official_live_auth(&db_auth)
+            .expect("heal must not fail");
+
+        assert!(healed, "第三方残骸之上必须写回官方登录");
+        let live: Value = crate::config::read_json_file(&auth_path).expect("read healed auth");
+        assert_eq!(live, db_auth, "写回的内容必须等于存档");
+    }
+
+    /// `codex logout` 会把 auth.json 整个删掉。文件不存在时自愈必须止步，
+    /// 否则等于把用户刚刚主动登出的账号复活。
+    #[test]
+    #[serial]
+    fn codex_official_heal_respects_deliberate_logout() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        std::fs::create_dir_all(crate::codex_config::get_codex_config_dir())
+            .expect("create codex dir");
+
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        assert!(!auth_path.exists(), "前置条件：auth.json 不存在");
+
+        let db_auth = chatgpt_auth_bundle("acct-1", "access-1", "2026-08-27T07:01:03Z");
+        let healed = ProxyService::heal_missing_codex_official_live_auth(&db_auth)
+            .expect("heal must not fail");
+
+        assert!(!healed, "文件缺失是主动登出的形状，不得自愈");
+        assert!(!auth_path.exists(), "自愈不得凭空创建 auth.json");
+    }
+
+    /// live 已经持有登录时自愈必须让路：磁盘上那一代恒比数据库快照新。
+    #[test]
+    #[serial]
+    fn codex_official_heal_never_overwrites_existing_login() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        std::fs::create_dir_all(crate::codex_config::get_codex_config_dir())
+            .expect("create codex dir");
+
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        let live_auth = chatgpt_auth_bundle("acct-1", "cli-rotated", "2026-09-01T00:00:00Z");
+        crate::config::write_json_file(&auth_path, &live_auth).expect("seed live login");
+
+        let stale_db_auth = chatgpt_auth_bundle("acct-1", "stale", "2026-08-27T07:01:03Z");
+        let healed = ProxyService::heal_missing_codex_official_live_auth(&stale_db_auth)
+            .expect("heal must not fail");
+
+        assert!(!healed, "live 已有登录时不得改写");
+        let kept: Value = crate::config::read_json_file(&auth_path).expect("read kept auth");
+        assert_eq!(kept, live_auth, "CLI 轮换出的那一代必须原样保留");
+    }
+
+    /// 数据库快照比 live 旧时，写回等于让 CLI 刚轮换出的 token 失效。
+    #[test]
+    #[serial]
+    fn codex_stale_official_snapshot_is_detected_as_regression() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        std::fs::create_dir_all(crate::codex_config::get_codex_config_dir())
+            .expect("create codex dir");
+
+        crate::config::write_json_file(
+            &crate::codex_config::get_codex_auth_path(),
+            &chatgpt_auth_bundle("acct-1", "cli-rotated", "2026-09-01T00:00:00Z"),
+        )
+        .expect("seed live login");
+
+        let stale = chatgpt_auth_bundle("acct-1", "stale", "2026-08-27T07:01:03Z");
+        assert!(
+            crate::codex_config::codex_auth_write_would_regress_live_login(&stale),
+            "同账号更旧的快照必须被判定为回滚"
+        );
+
+        let newer = chatgpt_auth_bundle("acct-1", "newer", "2026-09-02T00:00:00Z");
+        assert!(
+            !crate::codex_config::codex_auth_write_would_regress_live_login(&newer),
+            "更新的一代不算回滚"
+        );
+
+        let other_account = chatgpt_auth_bundle("acct-2", "stale", "2026-08-27T07:01:03Z");
+        assert!(
+            !crate::codex_config::codex_auth_write_would_regress_live_login(&other_account),
+            "换账号是用户的明确意图，不拦"
+        );
+    }
+
+    /// 还原时「备份 auth 为空 = 删除 auth.json」这条语义，必须建立在
+    /// **live 确实只是第三方残骸** 的正面证据上，而不是「没认出登录凭据」。
+    ///
+    /// 回归的事故：用户的 auth.json 被更早一步覆盖成了无法归类的形状，
+    /// 还原时既不满足「live 持有登录」的保护条件，又被当成可删对象，
+    /// 于是整份订阅登录被静默删除，磁盘上再无副本。
+    #[tokio::test]
+    #[serial]
+    async fn codex_restore_empty_auth_backup_keeps_unclassifiable_live_auth() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+
+        // 既没有可识别的凭据字段，也没有 OPENAI_API_KEY —— 不是第三方残骸。
+        let live_auth = json!({
+            "auth_mode": "chatgpt",
+            "tokens": { "account_id": "acct-1" },
+            "last_refresh": "2026-01-01T00:00:00Z"
+        });
+        crate::config::write_json_file(&crate::codex_config::get_codex_auth_path(), &live_auth)
+            .expect("seed live auth");
+
+        let backup_json = serde_json::to_string(&json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"https://custom.example/v1\"\nwire_api = \"responses\"\n"
+        }))
+        .expect("serialize backup");
+        db.save_live_backup("codex", &backup_json)
+            .await
+            .expect("seed live backup");
+
+        service
+            .restore_live_config_for_app_with_fallback(&AppType::Codex)
+            .await
+            .expect("restore codex live from backup");
+
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        assert!(
+            auth_path.exists(),
+            "无法归类的 live auth.json 不得被当作第三方残骸删除"
+        );
+        let kept: Value = crate::config::read_json_file(&auth_path).expect("read kept auth");
+        assert_eq!(kept, live_auth, "保留下来的 auth.json 必须原样未动");
+    }
+
+    /// 与上一条互为对照：live 确实是第三方残骸（有非空 `OPENAI_API_KEY`
+    /// 且无任何登录凭据）时，删除语义保持不变 —— 留着它只会让 Codex 把
+    /// 错误的 key 发往官方端点，拿到 401 且无从重新登录。
+    #[tokio::test]
+    #[serial]
+    async fn codex_restore_empty_auth_backup_still_deletes_third_party_residue() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+        crate::config::write_json_file(
+            &crate::codex_config::get_codex_auth_path(),
+            &json!({ "OPENAI_API_KEY": "sk-third-party" }),
+        )
+        .expect("seed third-party residue");
+
+        let backup_json = serde_json::to_string(&json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"https://custom.example/v1\"\nwire_api = \"responses\"\n"
+        }))
+        .expect("serialize backup");
+        db.save_live_backup("codex", &backup_json)
+            .await
+            .expect("seed live backup");
+
+        service
+            .restore_live_config_for_app_with_fallback(&AppType::Codex)
+            .await
+            .expect("restore codex live from backup");
+
+        assert!(
+            !crate::codex_config::get_codex_auth_path().exists(),
+            "第三方残骸仍应按原语义删除"
         );
     }
 

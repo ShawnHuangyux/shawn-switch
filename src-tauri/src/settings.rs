@@ -83,6 +83,38 @@ impl VisibleApps {
     }
 }
 
+/// 主页面显示的功能模块配置
+///
+/// 低频管理入口默认隐藏：多数用户在 Claude Code / Codex 内部管理
+/// skills、MCP、prompt，而不是在这里。Provider 切换、本地代理与用量
+/// 属于核心功能，不参与开关。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleModules {
+    #[serde(default)]
+    pub skills: bool,
+    #[serde(default)]
+    pub mcp: bool,
+    #[serde(default)]
+    pub prompts: bool,
+    #[serde(default)]
+    pub sessions: bool,
+    #[serde(default = "default_true")]
+    pub workspace: bool,
+}
+
+impl Default for VisibleModules {
+    fn default() -> Self {
+        Self {
+            skills: false,
+            mcp: false,
+            prompts: false,
+            sessions: false,
+            workspace: true,
+        }
+    }
+}
+
 /// WebDAV 同步状态（持久化同步进度信息）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -298,6 +330,12 @@ pub struct LocalMigrations {
     /// 这样重新开启能把"关闭期间"落入 openai 桶的官方会话补迁进来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_official_history_unify_v1: Option<CodexOfficialHistoryUnifyMigration>,
+    /// `preserve_codex_official_auth_on_switch` 默认值从 false 提升为 true 的
+    /// 一次性迁移标记。老配置里该字段已被显式写成 false，改 serde 默认值对
+    /// 它们无效，必须显式提升一次。标记写下后不再重复提升，用户之后手动
+    /// 关闭的意愿会被尊重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_preserve_official_auth_default_v1: Option<CodexPreserveOfficialAuthDefaultMigration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +359,15 @@ pub struct CodexProviderTemplateMigration {
     pub completed_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrated_provider_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPreserveOfficialAuthDefaultMigration {
+    pub completed_at: String,
+    /// true 表示这台机器上原本显式关着该开关，被这次迁移提升成了 true。
+    #[serde(default)]
+    pub raised_from_false: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,8 +429,16 @@ pub struct AppSettings {
     #[serde(default = "default_show_profile_switcher")]
     pub show_profile_switcher: bool,
     /// Keep Codex ChatGPT login material in auth.json when switching to third-party providers.
-    /// Opt-in: defaults to false so third-party switches cleanly overwrite auth.json.
-    #[serde(default)]
+    ///
+    /// Defaults to true. Codex keeps the ChatGPT login and a third-party
+    /// `OPENAI_API_KEY` in the same `auth.json` slot, so writing a provider key
+    /// there physically destroys the subscription login — and the stored
+    /// provider row holds the only other copy of those tokens. With this on,
+    /// third-party keys are demoted into `config.toml` as
+    /// `experimental_bearer_token` (`prepare_codex_provider_live_config`) and
+    /// `auth.json` is never touched. Takeover paths already do this
+    /// unconditionally; this setting only governs non-takeover switches.
+    #[serde(default = "default_preserve_codex_official_auth_on_switch")]
     pub preserve_codex_official_auth_on_switch: bool,
     /// Run official Codex providers under the shared "custom" model_provider id
     /// so official sessions share one resume-history bucket with third-party
@@ -410,6 +465,10 @@ pub struct AppSettings {
     // ===== 主页面显示的应用 =====
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_apps: Option<VisibleApps>,
+
+    // ===== 主页面显示的功能模块 =====
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_modules: Option<VisibleModules>,
 
     // ===== 设备级目录覆盖 =====
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +567,10 @@ fn default_show_profile_switcher() -> bool {
     true
 }
 
+fn default_preserve_codex_official_auth_on_switch() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -524,7 +587,7 @@ impl Default for AppSettings {
             usage_dashboard_refresh_interval_ms: None,
             enable_failover_toggle: false,
             show_profile_switcher: true,
-            preserve_codex_official_auth_on_switch: false,
+            preserve_codex_official_auth_on_switch: true,
             unify_codex_session_history: false,
             unify_codex_migrate_existing: None,
             failover_confirmed: None,
@@ -532,6 +595,7 @@ impl Default for AppSettings {
             common_config_confirmed: None,
             language: None,
             visible_apps: None,
+            visible_modules: None,
             claude_config_dir: None,
             codex_config_dir: None,
             gemini_config_dir: None,
@@ -815,6 +879,57 @@ pub fn mark_codex_third_party_history_provider_bucket_migrated(
             .get_or_insert_with(Default::default);
         migrations.codex_third_party_history_provider_bucket_v1 = Some(migration);
     })
+}
+
+/// 一次性提升 `preserve_codex_official_auth_on_switch` 的默认值。
+///
+/// 该开关的旧默认值是 false，含义是「切到第三方供应商时用第三方 auth 覆盖
+/// `~/.codex/auth.json`」。由于 Codex 把 ChatGPT 订阅登录和第三方
+/// `OPENAI_API_KEY` 放在同一个文件的同一个槽位，这个默认值意味着一次普通的
+/// 供应商切换就会物理销毁用户的订阅登录，而数据库里的供应商行是仅存的另一份
+/// 副本。新默认值 true 让第三方 key 改走 `config.toml` 的
+/// `experimental_bearer_token`，`auth.json` 全程零接触。
+///
+/// 仅靠改 serde 默认值不够：老 `settings.json` 里该字段已被显式序列化成
+/// `false`，缺省值根本不会生效。因此这里做一次显式提升，并写下标记，
+/// 保证只跑一次 —— 用户在此之后手动关掉开关的意愿会被尊重。
+///
+/// 返回是否实际把 false 提升成了 true。
+pub fn maybe_migrate_preserve_codex_official_auth_default() -> Result<bool, AppError> {
+    if get_settings()
+        .local_migrations
+        .as_ref()
+        .and_then(|migrations| migrations.codex_preserve_official_auth_default_v1.as_ref())
+        .is_some()
+    {
+        return Ok(false);
+    }
+
+    let mut raised = false;
+    // 判定与写入都在设置写锁内完成，避免与并发的 update_settings 竞态。
+    mutate_settings(|settings| {
+        let already_marked = settings
+            .local_migrations
+            .as_ref()
+            .and_then(|migrations| migrations.codex_preserve_official_auth_default_v1.as_ref())
+            .is_some();
+        if already_marked {
+            return;
+        }
+
+        raised = !settings.preserve_codex_official_auth_on_switch;
+        settings.preserve_codex_official_auth_on_switch = true;
+        settings
+            .local_migrations
+            .get_or_insert_with(Default::default)
+            .codex_preserve_official_auth_default_v1 =
+            Some(CodexPreserveOfficialAuthDefaultMigration {
+                completed_at: chrono::Utc::now().to_rfc3339(),
+                raised_from_false: raised,
+            });
+    })?;
+
+    Ok(raised)
 }
 
 pub fn is_codex_provider_template_migrated() -> bool {
@@ -1178,6 +1293,30 @@ pub fn update_s3_sync_status(status: WebDavSyncStatus) -> Result<(), AppError> {
 mod tests {
     use super::*;
     use crate::app_config::AppType;
+
+    /// 字段缺失时默认开启：Codex 把 ChatGPT 登录和第三方 key 放在
+    /// auth.json 的同一个槽位，默认必须是「不碰 auth.json」那一侧。
+    #[test]
+    fn preserve_codex_official_auth_defaults_on_when_field_absent() {
+        let settings: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("parse settings");
+        assert!(settings.preserve_codex_official_auth_on_switch);
+        assert!(AppSettings::default().preserve_codex_official_auth_on_switch);
+    }
+
+    /// 但老配置里该字段被显式写成了 false —— serde 默认值对它无效。
+    /// 这正是 `maybe_migrate_preserve_codex_official_auth_default` 存在的理由。
+    #[test]
+    fn preserve_codex_official_auth_explicit_false_survives_deserialization() {
+        let settings: AppSettings = serde_json::from_value(
+            serde_json::json!({ "preserveCodexOfficialAuthOnSwitch": false }),
+        )
+        .expect("parse settings");
+        assert!(
+            !settings.preserve_codex_official_auth_on_switch,
+            "显式 false 不会被 serde 默认值覆盖，只能靠一次性迁移提升"
+        );
+    }
 
     #[test]
     fn visible_apps_old_settings_default_claude_desktop_visible() {

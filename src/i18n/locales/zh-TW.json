@@ -335,6 +335,16 @@
       "title": "關於通用設定",
       "message": "「通用設定片段」可以在不同供應商之間共用外掛程式、環境變數等設定，避免切換供應商時遺失這些設定。\n\n使用方法：\n① 編輯供應商時點擊「編輯通用設定」→「從編輯內容擷取」\n② 新增供應商時勾選「套用通用設定」（預設已勾選）\n\n如果您新安裝了外掛程式或 Hook，請重新擷取一次通用設定。",
       "confirm": "我了解了"
+    },
+    "preserveCodexOfficialAuthOff": {
+      "title": "關閉訂閱登入保護？",
+      "message": "Codex 把 ChatGPT 訂閱登入和第三方 API 金鑰存在 auth.json 的同一個欄位裡。關閉後，下一次切換到第三方供應商就會覆蓋 auth.json，訂閱登入隨之消失，需要重新登入 Codex。只有在某個供應商確實要求金鑰寫進 auth.json 時才關閉。",
+      "confirm": "仍然關閉"
+    },
+    "restoreCodexAuthBackup": {
+      "title": "還原這份 Codex 登入？",
+      "message": "會用封存裡的登入覆蓋 ~/.codex/auth.json（封存時間 {{savedAt}}，帳號 {{account}}）。目前那份會先被封存，所以這一步同樣可逆。",
+      "confirm": "還原"
     }
   },
   "settings": {
@@ -703,8 +713,8 @@
     "skipClaudeOnboarding": "跳過 Claude Code 初次安裝確認",
     "skipClaudeOnboardingDescription": "開啟後跳過 Claude Code 初次安裝確認",
     "codexAuth": "Codex 應用增強",
-    "preserveCodexOfficialAuthOnSwitch": "非接管切換時保留官方登入",
-    "preserveCodexOfficialAuthOnSwitchDescription": "控制未開啟本機路由時切換第三方供應商是否保留 Codex 官方登入；路由接管期間一律保留",
+    "preserveCodexOfficialAuthOnSwitch": "非接管切換時保留訂閱登入",
+    "preserveCodexOfficialAuthOnSwitchDescription": "切換到第三方供應商時保住 auth.json 裡的 ChatGPT 訂閱登入，第三方金鑰改寫入 config.toml。關閉後第三方金鑰會直接覆蓋 auth.json，訂閱登入將被銷毀。路由接管期間一律保留。",
     "unifyCodexSessionHistory": "統一 Codex 會話歷史",
     "unifyCodexSessionHistoryDescription": "開啟後，官方訂閱將以共享的 custom 供應商標識執行，官方與第三方會話出現在同一歷史清單中，並可選擇把現有官方會話一併遷入（遷移前自動備份）。關閉開關時可按備份恢復遷入的會話。注意：跨供應商繼續舊會話時，對方後端可能無法解密會話中的 encrypted_content 推理內容，導致繼續失敗",
     "unifyCodexHistoryRestoreCompleted": "已按備份還原官方會話歷史（{{files}} 個會話檔案、{{rows}} 條索引記錄）",
@@ -720,6 +730,20 @@
       "opencodeDesc": "OpenCode CLI",
       "showProfileSwitcher": "顯示專案切換",
       "showProfileSwitcherDescription": "在主頁面頂部顯示專案切換入口"
+    },
+    "moduleVisibility": {
+      "title": "功能模組顯示",
+      "description": "關閉後主頁面不再顯示對應入口。功能與資料都會保留，隨時可以重新開啟",
+      "skills": "Skills 管理",
+      "skillsDescription": "低頻操作，通常直接在 Claude Code / Codex 內完成",
+      "mcp": "MCP 管理",
+      "mcpDescription": "低頻操作，通常直接在用戶端設定檔裡完成",
+      "prompts": "提示詞管理",
+      "promptsDescription": "在主頁面提供提示詞庫入口",
+      "sessions": "工作階段記錄",
+      "sessionsDescription": "在主頁面提供歷史工作階段瀏覽入口",
+      "workspace": "工作區",
+      "workspaceDescription": "在主頁面提供 OpenClaw 工作區入口"
     },
     "skillStorage": {
       "title": "Skills 儲存位置",
@@ -898,7 +922,12 @@
       "defaultCostMultiplierRequired": "預設倍率不能為空",
       "defaultCostMultiplierInvalid": "預設倍率格式不正確"
     },
-    "saveFailedGeneric": "儲存失敗，請重試"
+    "saveFailedGeneric": "儲存失敗，請重試",
+    "codexAuthBackupRestore": "還原 Codex 登入",
+    "codexAuthBackupRestoreDescription": "cc-switch 覆蓋 auth.json 前留下了 {{count}} 份登入封存，最近一份：{{savedAt}}",
+    "codexAuthBackupRestoreAction": "還原",
+    "codexAuthBackupRestored": "已從封存還原 Codex 登入",
+    "codexAuthBackupRestoreFailed": "還原 Codex 登入失敗"
   },
   "apps": {
     "claude": "Claude",
@@ -1353,40 +1382,17 @@
     "fetchModelsTimeout": "請求逾時，請檢查網路連線",
     "requiredFields": "請填寫供應商名稱、API 位址、API Key 和模型",
     "modelFallback": {
-      "title": "模型自動降級",
-      "description": "模型級錯誤後在同一供應商內嘗試備用模型。",
       "enable": "啟用模型自動降級",
-      "takeoverWarning": "需要啟用本機路由接管，此策略才會生效。",
-      "billingWarning": "重試為至少一次語義，可能產生重複計費請求。",
-      "streamingWarning": "啟用後會緩衝串流首段，並可能增加首 Token 延遲。",
-      "primaryModel": "Final outbound primary model",
-      "fallbackModel": "Fallback model",
-      "addChain": "Add chain",
-      "removeChain": "Remove chain",
-      "addFallback": "Add fallback",
-      "removeFallback": "Remove fallback",
-      "moveFallbackUp": "Move fallback up",
-      "moveFallbackDown": "Move fallback down",
-      "unknownPrimary": "This primary is not in the known outbound candidates; it will still be saved.",
-      "preview": "Route preview",
-      "previewLabels": {
-        "client": "Client request",
-        "primary": "Mapped primary",
-        "fallback": "Fallback"
-      },
-      "validation": {
-        "tooManyChains": "No more than 10 chains are allowed.",
-        "primaryRequired": "Primary model ID cannot be empty.",
-        "duplicatePrimary": "Primary models must be unique across chains.",
-        "tooManyCandidates": "Each chain can contain at most 5 models including the primary.",
-        "fallbackRequired": "Fallback model ID cannot be empty.",
-        "duplicateCandidate": "Models cannot be duplicated within a chain.",
-        "requiresFallback": "Enabling model fallback requires at least one fallback model."
-      }
+      "optInHint": "該供應商是否加入 app 級模型降級階梯。階梯本身在代理的故障轉移設定裡配置。",
+      "outboundModel": "出站模型：{{models}}",
+      "ladderDisabled": "app 級階梯目前是關閉的，不會發生任何降級。請到代理的故障轉移設定裡開啟。",
+      "unknownOutbound": "從目前設定裡解析不出出站模型，無法判斷命中哪條階梯。",
+      "noMatchingChain": "{{models}} 未命中階梯裡的任何首選模型 —— 該供應商永遠不會降級。請為它加一條階梯，或把出站模型對齊。"
     }
   },
   "modelFallbackHealth": {
     "title": "模型降級",
+    "ladderMismatch": "出站模型 {{models}} 未命中階梯裡的任何首選模型，該供應商不會發生模型降級。",
     "healthy": "健康",
     "degraded": "降級",
     "open": "熔斷已開啟",
@@ -2984,12 +2990,14 @@
       "streamingFirstByteHint": "等待首個資料區塊的最大時間，範圍 1-120 秒，預設 60 秒",
       "streamingIdleHint": "資料區塊之間的最大間隔，範圍 60-600 秒，填 0 停用（防止中途卡住）",
       "nonStreamingHint": "非串流請求的總逾時時間，範圍 60-1200 秒，預設 600 秒（10 分鐘）",
-      "maxModelAttemptsPerProvider": "每個供應商的模型嘗試上限",
-      "maxModelAttemptsPerProviderHint": "包含首選模型；設為 1 將停用模型降級（1-5）。",
-      "maxModelFallbackAttemptsTotal": "模型降級總嘗試上限",
-      "maxModelFallbackAttemptsTotalHint": "僅計算模型降級，不計算供應商故障轉移（0-10）。",
       "timeoutTriggersModelFallback": "逾時觸發模型降級",
-      "timeoutTriggersModelFallbackHint": "啟用後，逾時失敗會先嘗試下一個模型，再切換供應商。"
+      "timeoutTriggersModelFallbackHint": "啟用後，逾時失敗會先嘗試下一個模型，再切換供應商。",
+      "maxLadderDepth": "階梯最大深度",
+      "maxLadderDepthHint": "首選模型之下最多下探幾檔（0 表示關閉模型降級）。",
+      "maxTotalAttempts": "單次請求嘗試上限",
+      "maxTotalAttemptsHint": "一次用戶端請求最多發出多少次上游嘗試，含首選檔（1-20）。",
+      "modelFallbackBudgetSeconds": "降級掛鐘預算（秒）",
+      "modelFallbackBudgetSecondsHint": "超過這個時長就停止重試；0 表示不限制。"
     },
     "logging": {
       "enabled": "日誌紀錄已啟用",
@@ -3003,7 +3011,36 @@
       "stopFailed": "停止路由服務失敗：{{detail}}"
     },
     "stoppedWithRestore": "路由服務已關閉，已還原所有路由設定",
-    "stopWithRestoreFailed": "停止失敗：{{detail}}"
+    "stopWithRestoreFailed": "停止失敗：{{detail}}",
+    "modelFallback": {
+      "title": "模型降級階梯",
+      "description": "所有參與降級的供應商共用一份階梯。每一檔會先在全部供應商上試過，才下探到下一檔。",
+      "enable": "啟用模型自動降級",
+      "breadthFirstNote": "掃描是模型主序的：同一個模型會先在所有參與的供應商上試一遍，全失敗才降到下一檔。",
+      "billingWarning": "重試為至少一次語義，重複計費的風險隨掃描的供應商數量增長。",
+      "streamingWarning": "啟用後會緩衝串流首段，並可能增加首 Token 延遲。",
+      "primaryModel": "最終出站首選模型",
+      "fallbackModel": "備用模型",
+      "addChain": "新增階梯",
+      "removeChain": "刪除階梯",
+      "addFallback": "新增檔位",
+      "removeFallback": "刪除檔位",
+      "moveFallbackUp": "上移檔位",
+      "moveFallbackDown": "下移檔位",
+      "tierPreview": "第 {{tier}} 檔：{{model}} —— 橫掃所有參與的供應商",
+      "mismatchWarning": "以下供應商參與了模型降級，但出站模型沒有命中下面任何一個首選模型，因此永遠不會降級：",
+      "mismatchEntry": "{{provider}} —— 出站 {{models}}",
+      "validation": {
+        "tooManyChains": "階梯數量不能超過 10 條。",
+        "primaryRequired": "首選模型 ID 不能為空。",
+        "duplicatePrimary": "各階梯的首選模型不能重複。",
+        "tooManyCandidates": "單條階梯最多包含 5 個模型（含首選）。",
+        "fallbackRequired": "備用模型 ID 不能為空。",
+        "duplicateCandidate": "同一條階梯內的模型不能重複。",
+        "requiresFallback": "啟用模型自動降級時至少需要一個備用模型。"
+      },
+      "applied": "已降級到 {{toModel}}（供應商 {{provider}}，原請求 {{fromModel}}）"
+    }
   },
   "streamCheck": {
     "reachable": "{{providerName}} 連通正常 ({{responseTimeMs}}ms)",

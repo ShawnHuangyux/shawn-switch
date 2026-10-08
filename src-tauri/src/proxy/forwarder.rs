@@ -10,9 +10,7 @@ use super::{
     failover_switch::FailoverSwitchManager,
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
-    model_fallback::{
-        AttemptKind, FailureScope, ModelBreakerRegistry, RouteAttemptLimits, RouteAttemptPlanner,
-    },
+    model_fallback::{FailureScope, ModelBreakerRegistry, RouteAttemptLimits, RouteAttemptPlanner},
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore, get_adapter,
@@ -44,13 +42,15 @@ const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 
 const MAX_PRIME_BYTES: usize = 256 * 1024;
 
-fn model_fallback_active(app_type: &AppType, provider: &Provider) -> bool {
+/// 该 Provider 在本次请求里是否真的会走模型降级：既要它自己参与，也要 app 级
+/// 全局阶梯确实配了可用的降级候选。
+fn model_fallback_active(
+    app_type: &AppType,
+    provider: &Provider,
+    ladder: &crate::provider::ModelFallbackPolicy,
+) -> bool {
     super::model_fallback::provider_supports_model_fallback(app_type, provider)
-        && provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.model_fallback.as_ref())
-            .is_some_and(|policy| policy.is_effective())
+        && ladder.is_effective()
 }
 
 fn model_override_for_wire(model: &str, codex_responses_to_anthropic: bool) -> (&str, bool) {
@@ -216,12 +216,15 @@ pub struct RequestForwarder {
     streaming_first_byte_timeout: std::time::Duration,
     /// Whether provider-level automatic failover is enabled for this request.
     auto_failover_enabled: bool,
-    /// 单个客户端请求最多尝试的 provider 数。
+    /// 模型主序广度优先的尝试预算。
     ///
-    /// 由 `AppProxyConfig.max_retries` (UI: "请求失败时的重试次数, 0-10") 派生：
-    /// `max_attempts = max_retries + 1`，所以 max_retries=0 表示仅尝试一家、
-    /// max_retries=3（默认）表示最多 4 家。loop 同时受 providers.len() 自然限制。
+    /// `max_provider_sweep_width` 由 `AppProxyConfig.max_retries`
+    /// (UI: "请求失败时的重试次数, 0-10") 派生：`width = max_retries + 1`，
+    /// 但它现在限制的是**单个阶梯档位**扫描几家，而非整个请求的 Provider 总数。
+    /// loop 同时受 providers.len() 自然限制。
     route_attempt_limits: RouteAttemptLimits,
+    /// app 级模型降级阶梯，所有参与降级的 Provider 共用。
+    model_fallback_ladder: crate::provider::ModelFallbackPolicy,
     /// Whether timeout failures advance through the model chain.
     timeout_triggers_model_fallback: bool,
 }
@@ -291,6 +294,7 @@ impl RequestForwarder {
         optimizer_config: OptimizerConfig,
         copilot_optimizer_config: CopilotOptimizerConfig,
         route_attempt_limits: RouteAttemptLimits,
+        model_fallback_ladder: crate::provider::ModelFallbackPolicy,
         timeout_triggers_model_fallback: bool,
         auto_failover_enabled: bool,
     ) -> Self {
@@ -315,8 +319,44 @@ impl RequestForwarder {
                 streaming_first_byte_timeout,
             ),
             route_attempt_limits,
+            model_fallback_ladder,
             timeout_triggers_model_fallback,
             auto_failover_enabled,
+        }
+    }
+
+    /// 告诉前端本次请求实际被降级到了哪个模型。
+    ///
+    /// 静默降级是这个功能最大的产品风险：用户拿到一个更差的答案却毫无察觉，
+    /// 在长 agentic loop 里尤其代价高。
+    fn notify_model_fallback_applied(
+        &self,
+        app_type: &str,
+        provider: &Provider,
+        from_model: Option<&str>,
+        to_model: Option<&str>,
+    ) {
+        let Some(to_model) = to_model else {
+            return;
+        };
+        log::warn!(
+            "[{app_type}] [ModelFallback] 请求已降级: provider={} {} → {to_model}",
+            provider.id,
+            from_model.unwrap_or("?"),
+        );
+        use tauri::Emitter;
+        let Some(app) = self.app_handle.as_ref() else {
+            return;
+        };
+        let event = serde_json::json!({
+            "appType": app_type,
+            "providerId": provider.id,
+            "providerName": provider.name,
+            "fromModel": from_model,
+            "toModel": to_model,
+        });
+        if let Err(error) = app.emit("model-fallback-applied", event) {
+            log::error!("[{app_type}] [ModelFallback] 发射降级事件失败: {error}");
         }
     }
 
@@ -325,7 +365,9 @@ impl RequestForwarder {
         app_type: &AppType,
         provider: &Provider,
     ) -> std::time::Duration {
-        if self.auto_failover_enabled || model_fallback_active(app_type, provider) {
+        if self.auto_failover_enabled
+            || model_fallback_active(app_type, provider, &self.model_fallback_ladder)
+        {
             self.streaming_first_byte_timeout
         } else {
             std::time::Duration::ZERO
@@ -673,8 +715,14 @@ impl RequestForwarder {
 
         // 单 Provider 场景下跳过熔断器检查（故障转移关闭时）
         let bypass_circuit_breaker = providers.len() == 1;
-        let mut planner = RouteAttemptPlanner::new(&providers, app_type, self.route_attempt_limits);
-        // 一个 Provider 的 primary + model fallback 链共享同一 HalfOpen permit。
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            app_type,
+            &self.model_fallback_ladder,
+            self.route_attempt_limits,
+        );
+        // 模型主序下相邻尝试落在不同 Provider 上，permit 无法跨尝试复用：
+        // 每次尝试都要为它自己的 Provider 单独取一次。
         let mut provider_permit: Option<(usize, bool)> = None;
 
         while let Some(attempt) = planner.next_attempt() {
@@ -684,12 +732,9 @@ impl RequestForwarder {
             let mut budget_rectifier_retried = false;
             let mut media_rectifier_retried = false;
 
-            let used_half_open_permit = if attempt.kind == AttemptKind::ModelFallback {
-                provider_permit
-                    .filter(|(index, _)| *index == attempt.provider_index)
-                    .map(|(_, used)| used)
-                    .unwrap_or(false)
-            } else {
+            // 每次尝试都独立取 Provider permit——模型降级档位同样会跨 Provider，
+            // 不能沿用上一次尝试的 permit，否则降级尝试会绕过 Provider 熔断器。
+            let used_half_open_permit = {
                 if let Some((previous_index, used)) = provider_permit.take() {
                     if previous_index != attempt.provider_index {
                         let previous = &providers[previous_index];
@@ -753,10 +798,9 @@ impl RequestForwarder {
                     body.clone()
                 };
 
-            // 真正发出 Provider 的 primary attempt 才占用 provider 尝试额度；模型 fallback 不计。
-            if attempt.kind != AttemptKind::ModelFallback {
-                attempted_providers += 1;
-            }
+            // 模型主序下每次尝试都是一次独立的 Provider 请求（降级档位同样跨
+            // Provider 扫描），所以一律计入。
+            attempted_providers += 1;
 
             // 更新状态中的当前 Provider 信息（per-attempt 维度的标识）
             //
@@ -785,6 +829,16 @@ impl RequestForwarder {
                 .await
             {
                 Ok(success) => {
+                    // 降级成功意味着用户拿到的是一个更差的模型的回答。事后的健康度
+                    // 面板不够——必须当场告诉他。
+                    if attempt.model_priority > 0 {
+                        self.notify_model_fallback_applied(
+                            app_type_str,
+                            provider,
+                            planner.ladder_primary(),
+                            attempt.model_override.as_deref(),
+                        );
+                    }
                     return Ok(self
                         .finalize_success(
                             provider,
@@ -1252,22 +1306,18 @@ impl RequestForwarder {
                             .await;
                             last_error = Some(e);
                             last_provider = Some(provider.clone());
-                            let has_model_fallback = if attempt.kind == AttemptKind::ModelFallback {
-                                true
-                            } else {
-                                planner.can_fallback_model(outbound_model.as_deref())
-                            };
                             planner.record_failure(FailureScope::Model, outbound_model.as_deref());
-                            if !has_model_fallback {
-                                self.router
-                                    .release_permit_neutral(
-                                        &provider.id,
-                                        app_type_str,
-                                        used_half_open_permit,
-                                    )
-                                    .await;
-                                provider_permit = None;
-                            }
+                            // 模型级失败后一定换到另一家（同档扫描或下探后复位），
+                            // 所以本家的 permit 总是要中性释放——模型不行不是这家
+                            // Provider 的健康度问题。
+                            self.router
+                                .release_permit_neutral(
+                                    &provider.id,
+                                    app_type_str,
+                                    used_half_open_permit,
+                                )
+                                .await;
+                            provider_permit = None;
                             continue;
                         }
                         FailureScope::Provider => {
@@ -2641,7 +2691,7 @@ impl RequestForwarder {
                 response = self
                     .validate_codex_anthropic_success_response(response)
                     .await?;
-            } else if model_fallback_active(app_type, provider)
+            } else if model_fallback_active(app_type, provider, &self.model_fallback_ladder)
                 && request_is_streaming
                 && (codex_responses_to_anthropic
                     || matches!(resolved_claude_api_format.as_deref(), Some("anthropic")))
@@ -4182,10 +4232,10 @@ mod tests {
             streaming_first_byte_timeout,
             auto_failover_enabled: false,
             route_attempt_limits: RouteAttemptLimits {
-                max_model_attempts_per_provider: 3,
-                max_provider_attempts: 1,
-                max_model_fallback_attempts_total: 3,
+                max_provider_sweep_width: 1,
+                ..RouteAttemptLimits::default()
             },
+            model_fallback_ladder: crate::provider::ModelFallbackPolicy::default(),
             timeout_triggers_model_fallback: false,
         }
     }
@@ -4193,16 +4243,21 @@ mod tests {
     fn provider_with_effective_model_fallback() -> Provider {
         let mut provider = test_provider_with_type(None);
         provider.meta = Some(crate::provider::ProviderMeta {
-            model_fallback: Some(crate::provider::ModelFallbackPolicy {
-                enabled: true,
-                chains: vec![crate::provider::ModelFallbackChain {
-                    primary_model: "m1".into(),
-                    fallback_models: vec!["m2".into()],
-                }],
-            }),
+            model_fallback_enabled: Some(true),
             ..Default::default()
         });
         provider
+    }
+
+    /// 只有"Provider 参与 + 全局阶梯有内容"同时成立才算生效。
+    fn test_ladder() -> crate::provider::ModelFallbackPolicy {
+        crate::provider::ModelFallbackPolicy {
+            enabled: true,
+            chains: vec![crate::provider::ModelFallbackChain {
+                primary_model: "m1".into(),
+                fallback_models: vec!["m2".into()],
+            }],
+        }
     }
 
     #[test]
@@ -4230,12 +4285,25 @@ mod tests {
 
     #[test]
     fn first_byte_timeout_is_enabled_by_effective_model_chain() {
-        let forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        let mut forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        forwarder.model_fallback_ladder = test_ladder();
         let provider = provider_with_effective_model_fallback();
 
         assert_eq!(
             forwarder.effective_first_byte_timeout(&AppType::Claude, &provider),
             Duration::from_secs(17)
+        );
+    }
+
+    /// 供应商参与但全局阶梯为空时，探测同样不该被打开。
+    #[test]
+    fn first_byte_timeout_stays_off_when_the_global_ladder_is_empty() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(17));
+        let provider = provider_with_effective_model_fallback();
+
+        assert_eq!(
+            forwarder.effective_first_byte_timeout(&AppType::Claude, &provider),
+            Duration::ZERO
         );
     }
 
@@ -4506,20 +4574,28 @@ mod tests {
     #[test]
     fn anthropic_semantic_prime_is_gated_by_effective_model_fallback() {
         let provider = Provider::with_id("p1".into(), "P1".into(), json!({}), None);
-        assert!(!model_fallback_active(&AppType::Claude, &provider));
+        assert!(!model_fallback_active(
+            &AppType::Claude,
+            &provider,
+            &test_ladder()
+        ));
 
         let mut enabled = provider;
         enabled.meta = Some(crate::provider::ProviderMeta {
-            model_fallback: Some(crate::provider::ModelFallbackPolicy {
-                enabled: true,
-                chains: vec![crate::provider::ModelFallbackChain {
-                    primary_model: "m1".into(),
-                    fallback_models: vec!["m2".into()],
-                }],
-            }),
+            model_fallback_enabled: Some(true),
             ..Default::default()
         });
-        assert!(model_fallback_active(&AppType::Claude, &enabled));
+        assert!(model_fallback_active(
+            &AppType::Claude,
+            &enabled,
+            &test_ladder()
+        ));
+        // Provider 参与但全局阶梯为空时同样不生效。
+        assert!(!model_fallback_active(
+            &AppType::Claude,
+            &enabled,
+            &crate::provider::ModelFallbackPolicy::default()
+        ));
     }
 
     #[tokio::test]

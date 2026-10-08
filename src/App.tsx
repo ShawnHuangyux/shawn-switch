@@ -29,7 +29,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Provider, VisibleApps } from "@/types";
+import type { Provider, VisibleApps, VisibleModules } from "@/types";
 import type { EnvConflict } from "@/types/env";
 import { proxyKeys, useProvidersQuery, useSettingsQuery } from "@/lib/query";
 import {
@@ -38,6 +38,7 @@ import {
   settingsApi,
   type AppId,
   type ProviderSwitchEvent,
+  type ModelFallbackAppliedEvent,
 } from "@/lib/api";
 import { checkAllEnvConflicts, checkEnvConflicts } from "@/lib/api/env";
 import { useProviderActions } from "@/hooks/useProviderActions";
@@ -110,6 +111,7 @@ import HermesMemoryPanel from "@/components/hermes/HermesMemoryPanel";
 import {
   APP_IDS,
   DEFAULT_VISIBLE_APPS,
+  DEFAULT_VISIBLE_MODULES,
   isProxyAppId,
 } from "@/config/appConfig";
 
@@ -214,6 +216,14 @@ function App() {
     [settingsData?.visibleApps],
   );
 
+  const visibleModules = useMemo<VisibleModules>(
+    () => ({
+      ...DEFAULT_VISIBLE_MODULES,
+      ...settingsData?.visibleModules,
+    }),
+    [settingsData?.visibleModules],
+  );
+
   const getFirstVisibleApp = (): AppId => {
     return APP_IDS.find((app) => visibleApps[app]) ?? "claude";
   };
@@ -223,6 +233,24 @@ function App() {
       setActiveApp(getFirstVisibleApp());
     }
   }, [visibleApps, activeApp]);
+
+  // Fallback when the current view belongs to a module the user has hidden.
+  // Wait for persisted settings: before they load visibleModules is still the
+  // all-hidden default, which would bounce a remembered view the user enabled.
+  useEffect(() => {
+    if (!settingsData) return;
+    const hiddenModuleViews: Partial<Record<View, boolean>> = {
+      skills: !visibleModules.skills,
+      skillsDiscovery: !visibleModules.skills,
+      mcp: !visibleModules.mcp,
+      prompts: !visibleModules.prompts,
+      sessions: !visibleModules.sessions,
+      workspace: !visibleModules.workspace,
+    };
+    if (hiddenModuleViews[currentView]) {
+      setCurrentView("providers");
+    }
+  }, [settingsData, visibleModules, currentView]);
 
   // Fallback from sessions view when switching to an app without session support
   useEffect(() => {
@@ -307,17 +335,19 @@ function App() {
       currentView === "openclawAgents");
   const { data: openclawHealthWarnings = [] } =
     useOpenClawHealth(isOpenClawView);
-  const hasSkillsSupport = sharedFeatureApp !== "openclaw";
+  const hasSkillsSupport =
+    visibleModules.skills && sharedFeatureApp !== "openclaw";
   const hasSessionSupport =
-    sharedFeatureApp === "claude" ||
-    sharedFeatureApp === "codex" ||
-    sharedFeatureApp === "grokbuild" ||
-    sharedFeatureApp === "opencode" ||
-    sharedFeatureApp === "openclaw" ||
-    sharedFeatureApp === "gemini" ||
-    sharedFeatureApp === "hermes" ||
-    sharedFeatureApp === "pi";
-  const hasMcpSupport = sharedFeatureApp !== "pi";
+    visibleModules.sessions &&
+    (sharedFeatureApp === "claude" ||
+      sharedFeatureApp === "codex" ||
+      sharedFeatureApp === "grokbuild" ||
+      sharedFeatureApp === "opencode" ||
+      sharedFeatureApp === "openclaw" ||
+      sharedFeatureApp === "gemini" ||
+      sharedFeatureApp === "hermes" ||
+      sharedFeatureApp === "pi");
+  const hasMcpSupport = visibleModules.mcp && sharedFeatureApp !== "pi";
 
   const {
     addProvider,
@@ -428,6 +458,21 @@ function App() {
       unsubscribe?.();
     };
   }, [activeApp, queryClient, refetch]);
+
+  // 模型降级是静默的质量损失：用户拿到的是更差模型的回答却毫无察觉，
+  // 在长 agentic loop 里代价尤其高。事后的健康度面板不够，必须当场提示。
+  useTauriEvent<ModelFallbackAppliedEvent>(
+    "model-fallback-applied",
+    (event) => {
+      toast.warning(
+        t("proxy.modelFallback.applied", {
+          provider: event.providerName || event.providerId,
+          fromModel: event.fromModel ?? "?",
+          toModel: event.toModel,
+        }),
+      );
+    },
+  );
 
   useTauriEvent("universal-provider-synced", async () => {
     await queryClient.invalidateQueries({ queryKey: ["providers"] });
@@ -1582,15 +1627,17 @@ function App() {
                         >
                           {activeApp === "hermes" ? (
                             <>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setCurrentView("skills")}
-                                className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
-                                title={t("skills.manage")}
-                              >
-                                <Wrench className="w-4 h-4" />
-                              </Button>
+                              {hasSkillsSupport && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setCurrentView("skills")}
+                                  className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
+                                  title={t("skills.manage")}
+                                >
+                                  <Wrench className="w-4 h-4" />
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1623,15 +1670,17 @@ function App() {
                             </>
                           ) : activeApp === "openclaw" ? (
                             <>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setCurrentView("workspace")}
-                                className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
-                                title={t("workspace.manage")}
-                              >
-                                <FolderOpen className="w-4 h-4" />
-                              </Button>
+                              {visibleModules.workspace && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setCurrentView("workspace")}
+                                  className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
+                                  title={t("workspace.manage")}
+                                >
+                                  <FolderOpen className="w-4 h-4" />
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1659,15 +1708,17 @@ function App() {
                               >
                                 <Cpu className="w-4 h-4" />
                               </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setCurrentView("sessions")}
-                                className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
-                                title={t("sessionManager.title")}
-                              >
-                                <History className="w-4 h-4" />
-                              </Button>
+                              {hasSessionSupport && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setCurrentView("sessions")}
+                                  className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
+                                  title={t("sessionManager.title")}
+                                >
+                                  <History className="w-4 h-4" />
+                                </Button>
+                              )}
                             </>
                           ) : (
                             <>
@@ -1686,15 +1737,17 @@ function App() {
                               >
                                 <Wrench className="flex-shrink-0 w-4 h-4" />
                               </Button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setCurrentView("prompts")}
-                                className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
-                                title={t("prompts.manage")}
-                              >
-                                <Book className="w-4 h-4" />
-                              </Button>
+                              {visibleModules.prompts && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setCurrentView("prompts")}
+                                  className="text-muted-foreground hover:text-foreground hover:bg-black/5 dark:hover:bg-white/5 w-8 px-2"
+                                  title={t("prompts.manage")}
+                                >
+                                  <Book className="w-4 h-4" />
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="sm"

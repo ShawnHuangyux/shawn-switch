@@ -1382,6 +1382,16 @@ const findTopLevelModelLineIndex = (
 
 // 从 Codex 的 TOML 配置文本中提取 model 字段（支持单/双引号；
 // 双引号串按 TOML 基本字符串反转义，保证与 setCodexModelName round-trip）
+/** 解析成功且是表时返回根表，否则 undefined（编辑中的半截 TOML 走这条）。 */
+const parseTomlRoot = (text: string): Record<string, unknown> | undefined => {
+  try {
+    const parsed = parseToml(text);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const extractCodexModelName = (
   configText: string | undefined | null,
 ): string | undefined => {
@@ -1389,6 +1399,15 @@ export const extractCodexModelName = (
     const raw = typeof configText === "string" ? configText : "";
     const text = normalizeTomlText(raw);
     if (!text) return undefined;
+    // 能解析就按 TOML 语义读根表的 model，与后端 `extract_codex_model_from_toml`
+    // 同口径。逐行正则只扫第一个表头以上，认不出 `[[array]]` 这类表头，会把表内
+    // 的 model 当成顶层读出来。解析失败才退回逐行——表单里编辑到一半的 TOML 本来
+    // 就是非法的，那时候把已填好的默认模型清空反而更糟。
+    const root = parseTomlRoot(text);
+    if (root) {
+      const model = typeof root.model === "string" ? root.model.trim() : "";
+      return model || undefined;
+    }
     const lines = text.split("\n");
     const topLevelEndIndex = getTopLevelEndIndex(lines);
     for (let i = 0; i < topLevelEndIndex; i += 1) {

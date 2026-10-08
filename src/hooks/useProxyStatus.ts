@@ -133,6 +133,10 @@ export function useProxyStatus() {
       );
       queryClient.invalidateQueries({ queryKey: proxyKeys.status });
       queryClient.invalidateQueries({ queryKey: proxyKeys.takeoverStatus });
+      // 见 useSetProxyTakeoverForApp：appConfig 缓存里的 `enabled` 就是接管开关。
+      queryClient.invalidateQueries({
+        queryKey: proxyKeys.appConfig(variables.appType),
+      });
     },
     onError: (error: Error) => {
       const detail =

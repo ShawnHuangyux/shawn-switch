@@ -1,6 +1,6 @@
 import React from "react";
 import type { AppId } from "@/lib/api/types";
-import type { VisibleApps } from "@/types";
+import type { VisibleApps, VisibleModules } from "@/types";
 import {
   ClaudeIcon,
   CodexIcon,
@@ -38,6 +38,29 @@ export const DEFAULT_VISIBLE_APPS: VisibleApps = {
   openclaw: true,
   hermes: true,
   pi: true,
+};
+
+export type ModuleId = keyof VisibleModules;
+
+export const MODULE_IDS: ModuleId[] = [
+  "skills",
+  "mcp",
+  "prompts",
+  "sessions",
+  "workspace",
+];
+
+/**
+ * Low-frequency management surfaces are hidden by default: most users manage
+ * skills / MCP / prompts inside Claude Code or Codex itself, not here. Provider
+ * switching, the local proxy and usage stay unconditionally available.
+ */
+export const DEFAULT_VISIBLE_MODULES: VisibleModules = {
+  skills: false,
+  mcp: false,
+  prompts: false,
+  sessions: false,
+  workspace: true,
 };
 
 /** App IDs shown in Skills panels. */

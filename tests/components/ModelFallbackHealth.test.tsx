@@ -1,6 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { ModelFallbackHealthRow } from "@/components/providers/ModelFallbackHealth";
+import {
+  ModelFallbackHealth,
+  ModelFallbackHealthRow,
+} from "@/components/providers/ModelFallbackHealth";
 
 const resetMutate = vi.fn();
 let health: {
@@ -30,7 +33,11 @@ vi.mock("@/lib/query/failover", () => ({
   useResetModelRouteHealth: () => ({ mutate: resetMutate, isPending: false }),
 }));
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (_key: string, fallback: string) => fallback }),
+  useTranslation: () => ({
+    // 带插值参数的调用没有字符串兜底，回落到 key 本身以便断言。
+    t: (key: string, fallback?: unknown) =>
+      typeof fallback === "string" ? fallback : key,
+  }),
 }));
 
 describe("ModelFallbackHealthRow", () => {
@@ -71,5 +78,39 @@ describe("ModelFallbackHealthRow", () => {
       appType: "claude",
       modelId: "model-a",
     });
+  });
+});
+
+describe("ModelFallbackHealth", () => {
+  /// 真正在跑的出站模型必须出现在健康列表里；只渲染阶梯模型会让
+  /// "一屏绿灯、底下连续失败" 的静默失效完全看不见。
+  it("lists the outbound model alongside the ladder models", () => {
+    render(
+      <ModelFallbackHealth
+        providerId="provider-1"
+        appType="codex"
+        models={["glm-5.4", "glm-5.3", "gpt-5.6-sol"]}
+      />,
+    );
+    for (const model of ["glm-5.4", "glm-5.3", "gpt-5.6-sol"]) {
+      expect(screen.getByText(model)).toBeInTheDocument();
+    }
+    expect(
+      screen.queryByText("modelFallbackHealth.ladderMismatch"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns when the outbound model matches no primary model", () => {
+    render(
+      <ModelFallbackHealth
+        providerId="provider-1"
+        appType="codex"
+        models={["glm-5.4", "glm-5.3"]}
+        mismatchModels={["glm-5.4"]}
+      />,
+    );
+    expect(
+      screen.getByText("modelFallbackHealth.ladderMismatch"),
+    ).toBeInTheDocument();
   });
 });

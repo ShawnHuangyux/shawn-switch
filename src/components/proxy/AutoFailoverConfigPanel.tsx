@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,17 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Save, Loader2, Info } from "lucide-react";
 import { toast } from "sonner";
 import { useAppProxyConfig, useUpdateAppProxyConfig } from "@/lib/query/proxy";
+import {
+  ModelFallbackLadderEditor,
+  validateModelFallbackLadder,
+} from "./ModelFallbackLadderEditor";
+import type { ModelFallbackPolicy } from "@/types";
+import { useProvidersQuery } from "@/lib/query";
+import {
+  providerMissesLadder,
+  resolveProviderOutboundModels,
+} from "@/components/providers/forms/modelFallbackHelpers";
+import type { AppId } from "@/lib/api";
 
 export interface AutoFailoverConfigPanelProps {
   appType: string;
@@ -26,8 +37,9 @@ export function AutoFailoverConfigPanel({
   const [formData, setFormData] = useState({
     autoFailoverEnabled: false,
     maxRetries: "3",
-    maxModelAttemptsPerProvider: "3",
-    maxModelFallbackAttemptsTotal: "3",
+    maxLadderDepth: "2",
+    maxTotalAttempts: "9",
+    modelFallbackBudgetSeconds: "0",
     timeoutTriggersModelFallback: false,
     streamingFirstByteTimeout: "60",
     streamingIdleTimeout: "120",
@@ -38,16 +50,55 @@ export function AutoFailoverConfigPanel({
     circuitErrorRateThreshold: "50", // 存储百分比值
     circuitMinRequests: "10",
   });
+  const [ladder, setLadder] = useState<ModelFallbackPolicy>({
+    enabled: false,
+    chains: [],
+  });
+
+  // 阶梯是全局的，但补全候选仍来自各供应商解析后的出站模型——
+  // 手打模型 ID 对同时插多家的用户是实打实的负担。
+  const { data: providersData } = useProvidersQuery(appType as AppId);
+  const providerOutboundModels = useMemo(
+    () =>
+      Object.values(providersData?.providers ?? {}).map((provider) => ({
+        name: provider.name,
+        joinsFallback: Boolean(provider.meta?.modelFallbackEnabled),
+        outboundModels: resolveProviderOutboundModels(
+          appType as AppId,
+          provider.settingsConfig as Record<string, unknown> | undefined,
+        ),
+      })),
+    [appType, providersData],
+  );
+  // 补全列出全部供应商：阶梯常常先于"参与降级"开关写好。
+  const ladderCandidates = useMemo(
+    () => [
+      ...new Set(
+        providerOutboundModels.flatMap((provider) => provider.outboundModels),
+      ),
+    ],
+    [providerOutboundModels],
+  );
+  // 阶梯按出站模型精确匹配，对不上的供应商不会降级。在编辑现场就点名，
+  // 否则只能等到线上连续失败、而卡片上阶梯模型全绿时才发现。
+  const ladderMismatches = useMemo(
+    () =>
+      providerOutboundModels.filter(
+        (provider) =>
+          provider.joinsFallback &&
+          providerMissesLadder(provider.outboundModels, ladder),
+      ),
+    [providerOutboundModels, ladder],
+  );
 
   useEffect(() => {
     if (config) {
       setFormData({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
-        maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
-        maxModelFallbackAttemptsTotal: String(
-          config.maxModelFallbackAttemptsTotal,
-        ),
+        maxLadderDepth: String(config.maxLadderDepth),
+        maxTotalAttempts: String(config.maxTotalAttempts),
+        modelFallbackBudgetSeconds: String(config.modelFallbackBudgetSeconds),
         timeoutTriggersModelFallback: config.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
@@ -60,6 +111,7 @@ export function AutoFailoverConfigPanel({
         ),
         circuitMinRequests: String(config.circuitMinRequests),
       });
+      setLadder(config.modelFallbackLadder ?? { enabled: false, chains: [] });
     }
   }, [config]);
 
@@ -76,8 +128,9 @@ export function AutoFailoverConfigPanel({
     // 定义各字段的有效范围
     const ranges = {
       maxRetries: { min: 0, max: 10 },
-      maxModelAttemptsPerProvider: { min: 1, max: 5 },
-      maxModelFallbackAttemptsTotal: { min: 0, max: 10 },
+      maxLadderDepth: { min: 0, max: 4 },
+      maxTotalAttempts: { min: 1, max: 20 },
+      modelFallbackBudgetSeconds: { min: 0, max: 600 },
       streamingFirstByteTimeout: { min: 1, max: 120 },
       streamingIdleTimeout: { min: 0, max: 600 },
       nonStreamingTimeout: { min: 60, max: 1200 },
@@ -91,12 +144,9 @@ export function AutoFailoverConfigPanel({
     // 解析原始值
     const raw = {
       maxRetries: parseNum(formData.maxRetries),
-      maxModelAttemptsPerProvider: parseNum(
-        formData.maxModelAttemptsPerProvider,
-      ),
-      maxModelFallbackAttemptsTotal: parseNum(
-        formData.maxModelFallbackAttemptsTotal,
-      ),
+      maxLadderDepth: parseNum(formData.maxLadderDepth),
+      maxTotalAttempts: parseNum(formData.maxTotalAttempts),
+      modelFallbackBudgetSeconds: parseNum(formData.modelFallbackBudgetSeconds),
       streamingFirstByteTimeout: parseNum(formData.streamingFirstByteTimeout),
       streamingIdleTimeout: parseNum(formData.streamingIdleTimeout),
       nonStreamingTimeout: parseNum(formData.nonStreamingTimeout),
@@ -125,14 +175,19 @@ export function AutoFailoverConfigPanel({
       t("proxy.autoFailover.maxRetries", "最大重试次数"),
     );
     checkRange(
-      raw.maxModelAttemptsPerProvider,
-      ranges.maxModelAttemptsPerProvider,
-      t("proxy.autoFailover.maxModelAttemptsPerProvider"),
+      raw.maxLadderDepth,
+      ranges.maxLadderDepth,
+      t("proxy.autoFailover.maxLadderDepth"),
     );
     checkRange(
-      raw.maxModelFallbackAttemptsTotal,
-      ranges.maxModelFallbackAttemptsTotal,
-      t("proxy.autoFailover.maxModelFallbackAttemptsTotal"),
+      raw.maxTotalAttempts,
+      ranges.maxTotalAttempts,
+      t("proxy.autoFailover.maxTotalAttempts"),
+    );
+    checkRange(
+      raw.modelFallbackBudgetSeconds,
+      ranges.modelFallbackBudgetSeconds,
+      t("proxy.autoFailover.modelFallbackBudgetSeconds"),
     );
     checkRange(
       raw.streamingFirstByteTimeout,
@@ -175,6 +230,12 @@ export function AutoFailoverConfigPanel({
       t("proxy.autoFailover.minRequests", "最小请求数"),
     );
 
+    const ladderError = validateModelFallbackLadder(ladder);
+    if (ladderError) {
+      toast.error(t(`proxy.modelFallback.validation.${ladderError}`));
+      return;
+    }
+
     if (errors.length > 0) {
       toast.error(
         t("proxy.autoFailover.validationFailed", {
@@ -191,8 +252,10 @@ export function AutoFailoverConfigPanel({
         enabled: config.enabled,
         autoFailoverEnabled: formData.autoFailoverEnabled,
         maxRetries: raw.maxRetries,
-        maxModelAttemptsPerProvider: raw.maxModelAttemptsPerProvider,
-        maxModelFallbackAttemptsTotal: raw.maxModelFallbackAttemptsTotal,
+        maxLadderDepth: raw.maxLadderDepth,
+        maxTotalAttempts: raw.maxTotalAttempts,
+        modelFallbackBudgetSeconds: raw.modelFallbackBudgetSeconds,
+        modelFallbackLadder: ladder,
         timeoutTriggersModelFallback: formData.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: raw.streamingFirstByteTimeout,
         streamingIdleTimeout: raw.streamingIdleTimeout,
@@ -219,10 +282,9 @@ export function AutoFailoverConfigPanel({
       setFormData({
         autoFailoverEnabled: config.autoFailoverEnabled,
         maxRetries: String(config.maxRetries),
-        maxModelAttemptsPerProvider: String(config.maxModelAttemptsPerProvider),
-        maxModelFallbackAttemptsTotal: String(
-          config.maxModelFallbackAttemptsTotal,
-        ),
+        maxLadderDepth: String(config.maxLadderDepth),
+        maxTotalAttempts: String(config.maxTotalAttempts),
+        modelFallbackBudgetSeconds: String(config.modelFallbackBudgetSeconds),
         timeoutTriggersModelFallback: config.timeoutTriggersModelFallback,
         streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
         streamingIdleTimeout: String(config.streamingIdleTimeout),
@@ -235,6 +297,7 @@ export function AutoFailoverConfigPanel({
         ),
         circuitMinRequests: String(config.circuitMinRequests),
       });
+      setLadder(config.modelFallbackLadder ?? { enabled: false, chains: [] });
     }
   };
 
@@ -298,48 +361,65 @@ export function AutoFailoverConfigPanel({
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor={`maxModelAttemptsPerProvider-${appType}`}>
-                {t("proxy.autoFailover.maxModelAttemptsPerProvider")}
+              <Label htmlFor={`maxLadderDepth-${appType}`}>
+                {t("proxy.autoFailover.maxLadderDepth")}
               </Label>
               <Input
-                id={`maxModelAttemptsPerProvider-${appType}`}
+                id={`maxLadderDepth-${appType}`}
                 type="number"
-                min="1"
-                max="5"
-                value={formData.maxModelAttemptsPerProvider}
+                min="0"
+                max="4"
+                value={formData.maxLadderDepth}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    maxModelAttemptsPerProvider: e.target.value,
-                  })
+                  setFormData({ ...formData, maxLadderDepth: e.target.value })
                 }
                 disabled={isDisabled}
               />
               <p className="text-xs text-muted-foreground">
-                {t("proxy.autoFailover.maxModelAttemptsPerProviderHint")}
+                {t("proxy.autoFailover.maxLadderDepthHint")}
               </p>
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor={`maxModelFallbackAttemptsTotal-${appType}`}>
-                {t("proxy.autoFailover.maxModelFallbackAttemptsTotal")}
+              <Label htmlFor={`maxTotalAttempts-${appType}`}>
+                {t("proxy.autoFailover.maxTotalAttempts")}
               </Label>
               <Input
-                id={`maxModelFallbackAttemptsTotal-${appType}`}
+                id={`maxTotalAttempts-${appType}`}
+                type="number"
+                min="1"
+                max="20"
+                value={formData.maxTotalAttempts}
+                onChange={(e) =>
+                  setFormData({ ...formData, maxTotalAttempts: e.target.value })
+                }
+                disabled={isDisabled}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("proxy.autoFailover.maxTotalAttemptsHint")}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor={`modelFallbackBudgetSeconds-${appType}`}>
+                {t("proxy.autoFailover.modelFallbackBudgetSeconds")}
+              </Label>
+              <Input
+                id={`modelFallbackBudgetSeconds-${appType}`}
                 type="number"
                 min="0"
-                max="10"
-                value={formData.maxModelFallbackAttemptsTotal}
+                max="600"
+                value={formData.modelFallbackBudgetSeconds}
                 onChange={(e) =>
                   setFormData({
                     ...formData,
-                    maxModelFallbackAttemptsTotal: e.target.value,
+                    modelFallbackBudgetSeconds: e.target.value,
                   })
                 }
                 disabled={isDisabled}
               />
               <p className="text-xs text-muted-foreground">
-                {t("proxy.autoFailover.maxModelFallbackAttemptsTotalHint")}
+                {t("proxy.autoFailover.modelFallbackBudgetSecondsHint")}
               </p>
             </div>
 
@@ -392,6 +472,14 @@ export function AutoFailoverConfigPanel({
             }
           />
         </div>
+
+        <ModelFallbackLadderEditor
+          value={ladder}
+          onChange={setLadder}
+          candidates={ladderCandidates}
+          mismatches={ladderMismatches}
+          disabled={isDisabled}
+        />
 
         {/* 超时配置 */}
         <div className="space-y-4 rounded-lg border border-white/10 bg-muted/30 p-4">

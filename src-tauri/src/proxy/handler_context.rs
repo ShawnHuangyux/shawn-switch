@@ -225,12 +225,17 @@ impl RequestContext {
             0
         };
 
+        // 模型主序下 max_retries 派生的是「单个阶梯档位扫描几个 Provider」，
+        // 而不再是整个请求的 Provider 总预算——否则光扫完 primary 档就会把预算
+        // 耗光，永远走不到下一档模型。
         let route_attempt_limits = super::model_fallback::RouteAttemptLimits {
-            max_provider_attempts: (max_retries as usize).saturating_add(1),
-            max_model_attempts_per_provider: self.app_config.max_model_attempts_per_provider
-                as usize,
-            max_model_fallback_attempts_total: self.app_config.max_model_fallback_attempts_total
-                as usize,
+            max_provider_sweep_width: (max_retries as usize).saturating_add(1),
+            max_ladder_depth: self.app_config.max_ladder_depth as usize,
+            max_total_attempts: self.app_config.max_total_attempts.max(1) as usize,
+            total_budget: match self.app_config.model_fallback_budget_seconds {
+                0 => None,
+                seconds => Some(std::time::Duration::from_secs(seconds as u64)),
+            },
         };
 
         RequestForwarder::new(
@@ -251,6 +256,7 @@ impl RequestContext {
             self.optimizer_config.clone(),
             self.copilot_optimizer_config.clone(),
             route_attempt_limits,
+            self.app_config.model_fallback_ladder.clone(),
             self.app_config.timeout_triggers_model_fallback,
             self.app_config.auto_failover_enabled,
         )

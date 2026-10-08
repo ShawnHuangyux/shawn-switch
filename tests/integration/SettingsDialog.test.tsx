@@ -183,6 +183,27 @@ describe("SettingsPage integration", () => {
     expect(getSettings().language).toBe("en");
   });
 
+  it("persists module visibility toggles", async () => {
+    renderDialog();
+
+    await waitFor(() =>
+      expect(screen.getByText("language:zh")).toBeInTheDocument(),
+    );
+
+    const skillsToggle = await screen.findByLabelText(
+      "settings.moduleVisibility.skills",
+    );
+    expect(skillsToggle).not.toBeChecked();
+
+    fireEvent.click(skillsToggle);
+
+    await waitFor(() =>
+      expect(getSettings().visibleModules?.skills).toBe(true),
+    );
+    // Core surfaces are not part of the switch table; other modules untouched.
+    expect(getSettings().visibleModules?.mcp).toBe(false);
+  });
+
   it("saves settings and handles restart prompt", async () => {
     renderDialog();
 

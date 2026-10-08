@@ -258,6 +258,9 @@ impl CodexLiveStateSnapshot {
             }
         }
         if !preserve_current_auth {
+            // 这一步会把 auth.json 精确还原成快照、或在快照为「不存在」时删除它。
+            // 两种都会抹掉此刻磁盘上的登录，先留一份可追溯的归档。
+            backup_codex_live_auth_if_valuable();
             for (label, state) in [
                 ("auth", &self.auth),
                 ("managed marker", &self.managed_marker),
@@ -280,21 +283,232 @@ impl CodexLiveStateSnapshot {
 
     fn chatgpt_auth_generation(state: &CodexLiveFileState) -> Option<(String, Option<i64>)> {
         let auth: Value = serde_json::from_slice(state.contents.as_deref()?).ok()?;
-        if auth.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
-            return None;
+        codex_chatgpt_auth_generation(&auth)
+    }
+}
+
+/// 存放 Codex 登录快照的目录：`<app_config_dir>/backups/codex-auth/`。
+pub fn codex_auth_backup_dir() -> PathBuf {
+    crate::config::get_app_config_dir()
+        .join("backups")
+        .join("codex-auth")
+}
+
+/// 最多保留多少份登录快照。凭据文件很小，10 份足够覆盖一次误操作的追溯窗口。
+const CODEX_AUTH_BACKUP_KEEP: usize = 10;
+
+/// 在任何会覆盖或删除 `auth.json` 的操作之前，把当前这份**有效登录**归档。
+///
+/// 这是最后一道防线：cc-switch 的每一层保护都可能因为判据没覆盖到某种形状
+/// 而失效，而 Codex 的登录凭据在磁盘上只有这一份副本（数据库里那份是快照，
+/// 可能已经过期）。归档失败绝不阻断调用方 —— 它只是保险，不是前置条件。
+///
+/// 只归档「确实含登录凭据」的内容：第三方 key 残骸、空对象、元数据残留都
+/// 没有恢复价值，归档它们只会把目录塞满、把真正有用的那几份挤出保留窗口。
+///
+/// 返回是否实际写了一份归档。
+pub fn backup_codex_live_auth_if_valuable() -> bool {
+    let auth_path = get_codex_auth_path();
+    let Ok(bytes) = fs::read(&auth_path) else {
+        return false;
+    };
+    let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    if !codex_auth_has_credential_login_material(&auth) {
+        return false;
+    }
+
+    let dir = codex_auth_backup_dir();
+    if let Err(error) = fs::create_dir_all(&dir) {
+        log::warn!("归档 Codex 登录失败（建目录 {}）: {error}", dir.display());
+        return false;
+    }
+
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    let path = dir.join(format!("auth-{stamp}.json"));
+    if let Err(error) = fs::write(&path, &bytes) {
+        log::warn!("归档 Codex 登录失败（写 {}）: {error}", path.display());
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 凭据文件，跟 Codex 自己的 auth.json 一样只给属主读写。
+        if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "归档 Codex 登录：设置权限失败 ({}): {error}",
+                path.display()
+            );
         }
-        let account_id = auth
-            .pointer("/tokens/account_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|account_id| !account_id.is_empty())?
-            .to_string();
-        let last_refresh_ms = auth
-            .get("last_refresh")
-            .and_then(Value::as_str)
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.timestamp_millis());
-        Some((account_id, last_refresh_ms))
+    }
+
+    prune_codex_auth_backups(&dir);
+    log::info!("已归档 Codex 登录快照: {}", path.display());
+    true
+}
+
+/// 一份 Codex 登录归档的摘要，用于设置页展示与恢复。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAuthBackupInfo {
+    /// 归档文件名（不含目录）。恢复时按文件名定位，避免把绝对路径暴露给前端。
+    pub file_name: String,
+    /// 归档时间，取自文件名里的时间戳。
+    pub saved_at: String,
+    /// 归档里那份登录的 ChatGPT 账号 id（非 ChatGPT 登录则为 None）。
+    pub account_id: Option<String>,
+}
+
+/// 列出最近的 Codex 登录归档，最新的在前。
+pub fn list_codex_auth_backups() -> Vec<CodexAuthBackupInfo> {
+    let dir = codex_auth_backup_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("auth-") && name.ends_with(".json"))
+        .collect();
+    names.sort();
+    names.reverse();
+
+    names
+        .into_iter()
+        .map(|file_name| {
+            let saved_at = file_name
+                .trim_start_matches("auth-")
+                .trim_end_matches(".json")
+                .to_string();
+            let account_id = fs::read(dir.join(&file_name))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|auth| codex_chatgpt_auth_generation(&auth))
+                .map(|(account_id, _)| account_id);
+            CodexAuthBackupInfo {
+                file_name,
+                saved_at,
+                account_id,
+            }
+        })
+        .collect()
+}
+
+/// 把某一份归档写回 `~/.codex/auth.json`。
+///
+/// 写回前先把当前这份（若仍有效）也归档一次，让「恢复错了」同样可逆。
+pub fn restore_codex_auth_backup(file_name: &str) -> Result<(), AppError> {
+    // 只接受归档目录里的裸文件名：前端传来的字符串不得变成任意路径。
+    if !file_name.starts_with("auth-")
+        || !file_name.ends_with(".json")
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return Err(AppError::Config(format!("非法的归档文件名: {file_name}")));
+    }
+
+    let path = codex_auth_backup_dir().join(file_name);
+    let bytes = fs::read(&path).map_err(|e| AppError::io(&path, e))?;
+    let auth: Value =
+        serde_json::from_slice(&bytes).map_err(|e| AppError::JsonSerialize { source: e })?;
+    if !codex_auth_has_credential_login_material(&auth) {
+        return Err(AppError::Config(
+            "该归档不含可用的登录凭据，拒绝写回".to_string(),
+        ));
+    }
+
+    // 当前这份也留一份，恢复本身同样可逆。
+    backup_codex_live_auth_if_valuable();
+
+    let auth_path = get_codex_auth_path();
+    if let Some(parent) = auth_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+    }
+    // 原样写回归档字节，并按凭据文件的权限落盘（unix 0600）。
+    crate::config::atomic_write_private(&auth_path, &bytes)?;
+    log::info!("已从归档恢复 Codex 登录: {file_name}");
+    Ok(())
+}
+
+/// 只保留最近 `CODEX_AUTH_BACKUP_KEEP` 份归档。按文件名排序即时间序
+/// （时间戳是定宽的 `%Y%m%dT%H%M%S%.3fZ`）。
+fn prune_codex_auth_backups(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("auth-") && name.ends_with(".json"))
+        })
+        .collect();
+    if files.len() <= CODEX_AUTH_BACKUP_KEEP {
+        return;
+    }
+    files.sort();
+    let drop_count = files.len() - CODEX_AUTH_BACKUP_KEEP;
+    for path in files.into_iter().take(drop_count) {
+        if let Err(error) = fs::remove_file(&path) {
+            log::warn!("清理 Codex 登录归档失败 ({}): {error}", path.display());
+        }
+    }
+}
+
+/// 从一份 Codex auth 里取出「ChatGPT 登录代」标识：账号 id + `last_refresh` 毫秒。
+///
+/// 非 ChatGPT 登录、或缺账号 id 的，返回 None —— 无法比较代次。
+pub fn codex_chatgpt_auth_generation(auth: &Value) -> Option<(String, Option<i64>)> {
+    if auth.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
+        return None;
+    }
+    let account_id = auth
+        .pointer("/tokens/account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|account_id| !account_id.is_empty())?
+        .to_string();
+    let last_refresh_ms = auth
+        .get("last_refresh")
+        .and_then(Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp_millis());
+    Some((account_id, last_refresh_ms))
+}
+
+/// 待写入的 `candidate` 是否会把磁盘上的登录回滚到更旧的一代。
+///
+/// 只有「同一个 ChatGPT 账号、且 live 的 `last_refresh` 严格更新」才算回滚。
+/// 换账号是用户的明确意图，不拦；读不出 live 也不拦（没有可保护的东西）。
+///
+/// 存在的理由：数据库里存的官方 auth 是某一时刻的快照，而 Codex CLI 会自行
+/// 刷新 `auth.json`。把陈旧快照写回去会让 CLI 刚轮换出的 refresh_token 失效，
+/// 用户表现为「切了一下供应商就掉登录」。
+pub fn codex_auth_write_would_regress_live_login(candidate: &Value) -> bool {
+    let Some((candidate_account, candidate_time)) = codex_chatgpt_auth_generation(candidate) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(get_codex_auth_path()) else {
+        return false;
+    };
+    let Ok(live_auth) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some((live_account, live_time)) = codex_chatgpt_auth_generation(&live_auth) else {
+        return false;
+    };
+    if live_account != candidate_account {
+        return false;
+    }
+    match (candidate_time, live_time) {
+        (Some(candidate_time), Some(live_time)) => live_time > candidate_time,
+        // 候选没有时间戳而 live 有：live 是可辨认的更新一代。
+        (None, Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -591,6 +805,7 @@ pub fn clear_codex_live_auth_for_managed_account_if_unchanged(
                     )));
                 }
             }
+            backup_codex_live_auth_if_valuable();
             delete_file(&auth_path)?;
             removed_matching_auth = true;
         }
@@ -773,6 +988,8 @@ pub fn write_codex_live_atomic(
     auth: &Value,
     config_text_opt: Option<&str>,
 ) -> Result<(), AppError> {
+    // 覆盖 auth.json 的主要入口，覆盖即销毁磁盘上唯一那份登录。
+    backup_codex_live_auth_if_valuable();
     let auth_path = get_codex_auth_path();
     let config_path = get_codex_config_path();
 
@@ -1049,6 +1266,7 @@ pub fn clear_stale_codex_live_auth_after_official_switch(
     if !codex_live_auth_is_stale_third_party_residue(&live_auth) {
         return Ok(false);
     }
+    backup_codex_live_auth_if_valuable();
     delete_file(&auth_path)?;
     Ok(true)
 }
@@ -2816,11 +3034,55 @@ pub fn write_codex_live_for_provider(
             && !crate::settings::preserve_codex_official_auth_on_switch());
 
     if should_write_auth {
-        write_codex_live_atomic(auth, config_text)
-    } else {
-        let live_config = prepare_codex_provider_live_config(auth, config_text.unwrap_or(""))?;
-        write_codex_live_config_atomic(Some(&live_config))
+        // 官方卡携带的是数据库里的登录快照，而 Codex CLI 会自行刷新
+        // auth.json。快照比 live 旧时写回去等于让 CLI 刚轮换出的 token 失效，
+        // 所以这一代保留 live，只落 config。
+        if category == Some("official") && codex_auth_write_would_regress_live_login(auth) {
+            log::info!("Codex 切换：live 持有同账号更新的登录代，保留 live auth.json，仅写 config");
+            return match config_text {
+                Some(config_text) => write_codex_live_config_atomic(Some(config_text)),
+                // 没有 config 文本时什么都不写：传 None 会把 config.toml 清空。
+                None => Ok(()),
+            };
+        }
+        return write_codex_live_atomic(auth, config_text);
     }
+
+    match prepare_codex_provider_live_config(auth, config_text.unwrap_or("")) {
+        Ok(live_config) => write_codex_live_config_atomic(Some(&live_config)),
+        Err(error) => {
+            // The auth-preserving path needs a `config.toml` to park the bearer
+            // token in; a provider that carries a key but no config text leaves
+            // `auth.json` as the only place to put it. That file is also where
+            // the ChatGPT subscription login lives, so degrade to it only when
+            // there is no login to destroy — otherwise surface the error and
+            // let the user fix the provider's config.
+            if live_codex_auth_has_credential_login_material() {
+                log::warn!(
+                    "Codex 切换：供应商缺少 config.toml 无法写入 bearer token，而 live auth.json 持有登录凭据，拒绝覆盖"
+                );
+                return Err(error);
+            }
+            log::warn!(
+                "Codex 切换：供应商缺少 config.toml，回退为写入 auth.json（live 无登录凭据，无可保护内容）"
+            );
+            write_codex_live_atomic(auth, config_text)
+        }
+    }
+}
+
+/// 读回当前磁盘上的 `auth.json`，判断它是否持有真实登录凭据。
+///
+/// 读取失败或文件不存在都保守地当作「没有可保护的登录」——这个判断只用于
+/// 决定要不要降级去写 `auth.json`，读不出内容时阻断切换没有意义。
+fn live_codex_auth_has_credential_login_material() -> bool {
+    let auth_path = get_codex_auth_path();
+    let Ok(bytes) = fs::read(&auth_path) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .map(|auth| codex_auth_has_credential_login_material(&auth))
+        .unwrap_or(false)
 }
 
 /// Build the live Codex config for provider switching.

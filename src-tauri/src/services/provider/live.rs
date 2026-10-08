@@ -1197,6 +1197,8 @@ impl LiveSnapshot {
             LiveSnapshot::Codex { auth, config } => {
                 let auth_path = get_codex_auth_path();
                 let config_path = get_codex_config_path();
+                // 回滚会把 auth.json 覆盖成快照或删掉，先留一份归档。
+                crate::codex_config::backup_codex_live_auth_if_valuable();
                 if let Some(value) = auth {
                     write_json_file(&auth_path, value)?;
                 } else if auth_path.exists() {

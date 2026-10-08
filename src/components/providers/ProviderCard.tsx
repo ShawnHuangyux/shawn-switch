@@ -41,7 +41,12 @@ import { useUsageQuery } from "@/lib/query/queries";
 import { resolveProviderIcon } from "@/utils/providerIcon";
 import { ProviderStatusBadge } from "@/components/providers/ProviderStatusBadge";
 import { ModelFallbackHealth } from "@/components/providers/ModelFallbackHealth";
+import {
+  providerMissesLadder,
+  resolveProviderOutboundModels,
+} from "@/components/providers/forms/modelFallbackHelpers";
 import { isAdditiveAppId, isProxyAppId } from "@/config/appConfig";
+import { useAppProxyConfig } from "@/lib/query/proxy";
 
 interface DragHandleProps {
   attributes: DraggableAttributes;
@@ -327,21 +332,40 @@ export function ProviderCard({
   const hasMultiplePlans =
     usage?.success && usage.data && usage.data.length > 1 && !isTokenPlan;
 
+  // 降级链是 app 级全局阶梯；这张卡只在该供应商参与降级时展示其模型健康度。
+  const { data: proxyConfig } = useAppProxyConfig(
+    isProxyAppId(appId) ? appId : "",
+  );
+  const ladder = proxyConfig?.modelFallbackLadder;
+  const outboundModels = useMemo(
+    () =>
+      resolveProviderOutboundModels(
+        appId,
+        provider.settingsConfig as Record<string, unknown> | undefined,
+      ),
+    [appId, provider.settingsConfig],
+  );
   const modelFallbackModels = useMemo(() => {
-    const policy = provider.meta?.modelFallback;
-    if (!policy?.enabled) return [];
+    if (!provider.meta?.modelFallbackEnabled || !ladder?.enabled) return [];
     return [
       ...new Set(
-        (policy.chains ?? [])
-          .flatMap((chain) => [
+        // 出站模型排在最前：它才是实际在跑的那个，阶梯里的模型只有降级后才会
+        // 被用到。漏掉它就会出现"一屏绿灯，底下连续失败"。
+        [
+          ...outboundModels,
+          ...(ladder.chains ?? []).flatMap((chain) => [
             chain.primaryModel,
             ...(chain.fallbackModels ?? []),
-          ])
+          ]),
+        ]
           .map((model) => model.trim())
-          .filter(Boolean),
+          .filter((model): model is string => Boolean(model)),
       ),
     ];
-  }, [provider.meta?.modelFallback]);
+  }, [provider.meta?.modelFallbackEnabled, ladder, outboundModels]);
+  const missesLadder =
+    Boolean(provider.meta?.modelFallbackEnabled) &&
+    providerMissesLadder(outboundModels, ladder);
 
   const [isExpanded, setIsExpanded] = useState(false);
 
@@ -759,6 +783,7 @@ export function ProviderCard({
           providerId={provider.id}
           appType={appId}
           models={modelFallbackModels}
+          mismatchModels={missesLadder ? outboundModels : []}
         />
       )}
 

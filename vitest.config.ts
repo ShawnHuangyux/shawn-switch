@@ -13,6 +13,13 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["./tests/setupGlobals.ts", "./tests/setupTests.ts"],
     globals: true,
+    exclude: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/.claude/**",
+      "**/.idea/**",
+      "**/.git/**",
+    ],
     coverage: {
       reporter: ["text", "lcov"],
     },

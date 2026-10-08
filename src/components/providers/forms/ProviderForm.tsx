@@ -28,7 +28,6 @@ import type {
   CodexChatReasoning,
   PromptCacheRoutingMode,
   ClaudeApiKeyField,
-  ModelFallbackPolicy,
 } from "@/types";
 import {
   providerPresets,
@@ -88,14 +87,13 @@ import { CodexFormFields } from "./CodexFormFields";
 import { GeminiFormFields } from "./GeminiFormFields";
 import { PiProviderForm } from "./PiProviderForm";
 import { OmoFormFields } from "./OmoFormFields";
-import { ModelFallbackEditor, validateModelFallbackPolicy } from "./ModelFallbackEditor";
-import { buildModelFallbackCandidates } from "./modelFallbackHelpers";
 import { supportsModelFallback } from "@/config/appConfig";
 import { parseOmoOtherFieldsObject } from "@/types/omo";
 import {
   ProviderAdvancedConfig,
   type PricingModelSourceOption,
 } from "./ProviderAdvancedConfig";
+import { ModelFallbackOptIn } from "./ModelFallbackOptIn";
 import {
   useProviderCategory,
   useApiKeyState,
@@ -625,8 +623,8 @@ function ProviderFormFull({
   const [customUserAgent, setCustomUserAgent] = useState<string>(
     () => initialData?.meta?.customUserAgent ?? "",
   );
-  const [modelFallback, setModelFallback] = useState<ModelFallbackPolicy | undefined>(
-    () => initialData?.meta?.modelFallback,
+  const [modelFallbackEnabled, setModelFallbackEnabled] = useState<boolean>(
+    () => initialData?.meta?.modelFallbackEnabled ?? false,
   );
   const [localProxyHeadersOverride, setLocalProxyHeadersOverride] =
     useState<string>(() =>
@@ -1119,13 +1117,6 @@ function ProviderFormFull({
     (appId === "claude" || appId === "codex") && category !== "official";
 
   const handleSubmit = async (values: ProviderFormData) => {
-    if (supportsModelFallback(appId, category) && !isCodexOfficialProvider && modelFallback) {
-      const validationError = validateModelFallbackPolicy(modelFallback);
-      if (validationError) {
-        toast.error(t(`providerForm.modelFallback.validation.${validationError}`));
-        return;
-      }
-    }
     const overridesResult = shouldApplyLocalProxyRequestOverrides
       ? buildLocalProxyRequestOverrides(
           localProxyHeadersOverride,
@@ -1842,9 +1833,10 @@ function ProviderFormFull({
         localIsFullUrl
           ? true
           : undefined,
-      modelFallback: supportsModelFallback(appId, category) && !isCodexOfficialProvider
-        ? modelFallback
-        : undefined,
+      modelFallbackEnabled:
+        supportsModelFallback(appId, category) && !isCodexOfficialProvider
+          ? modelFallbackEnabled
+          : undefined,
     };
 
     if (!isClaudeCodexOauthProvider && "codexFastMode" in nextMeta) {
@@ -2139,6 +2131,43 @@ function ProviderFormFull({
       iconColor: preset.iconColor ?? "",
     });
   };
+
+  // 降级阶梯按出站模型精确匹配，所以这里要用表单里正在编辑的值，
+  // 而不是已保存的 provider——改完默认模型立刻能看到还命不命中。
+  const formOutboundModels = useMemo(() => {
+    const models =
+      appId === "codex"
+        ? [extractCodexModelName(codexConfig ?? "") ?? codexModel]
+        : appId === "gemini"
+          ? [geminiModel]
+          : appId === "claude"
+            ? [
+                defaultHaikuModel,
+                defaultSonnetModel,
+                defaultOpusModel,
+                defaultFableModel,
+                claudeModel,
+              ]
+            : [];
+    return [
+      ...new Set(
+        models
+          .filter((model): model is string => typeof model === "string")
+          .map((model) => model.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }, [
+    appId,
+    codexConfig,
+    codexModel,
+    geminiModel,
+    defaultHaikuModel,
+    defaultSonnetModel,
+    defaultOpusModel,
+    defaultFableModel,
+    claudeModel,
+  ]);
 
   const settingsConfigErrorField = (
     <FormField
@@ -2803,31 +2832,16 @@ function ProviderFormFull({
               />
             )}
 
-          {supportsModelFallback(appId, category) && !isCodexOfficialProvider && (
-            <ModelFallbackEditor
-              value={modelFallback}
-              onChange={setModelFallback}
-              candidates={buildModelFallbackCandidates(
-                appId,
-                appId === "claude"
-                  ? {
-                      env: {
-                        ANTHROPIC_MODEL: claudeModel,
-                        ANTHROPIC_DEFAULT_HAIKU_MODEL: defaultHaikuModel,
-                        ANTHROPIC_DEFAULT_SONNET_MODEL: defaultSonnetModel,
-                        ANTHROPIC_DEFAULT_OPUS_MODEL: defaultOpusModel,
-                        ANTHROPIC_DEFAULT_FABLE_MODEL: defaultFableModel,
-                      },
-                    }
-                  : undefined,
-                appId === "codex"
-                  ? [codexModel, ...codexCatalogModels.map((entry) => entry.model)]
-                  : [],
-              )}
-              clientModel={appId === "claude" ? claudeModel : codexModel}
-              localRoutingEnabled={isProxyTakeover}
-            />
-          )}
+          {supportsModelFallback(appId, category) &&
+            !isCodexOfficialProvider && (
+              <ModelFallbackOptIn
+                id="provider-model-fallback-enabled"
+                appId={appId}
+                enabled={modelFallbackEnabled}
+                onChange={setModelFallbackEnabled}
+                outboundModels={formOutboundModels}
+              />
+            )}
 
           {showButtons && (
             <div className="flex justify-end gap-2">

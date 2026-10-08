@@ -98,12 +98,18 @@ interface HealthProps {
   providerId: string;
   appType: string;
   models: string[];
+  /**
+   * 该供应商的出站模型，当它们一个都没命中阶梯首选模型时传入。
+   * 非空即代表这个供应商根本不会降级。
+   */
+  mismatchModels?: string[];
 }
 
 export function ModelFallbackHealth({
   providerId,
   appType,
   models,
+  mismatchModels = [],
 }: HealthProps) {
   const { t } = useTranslation();
   return (
@@ -111,6 +117,13 @@ export function ModelFallbackHealth({
       <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
         {t("modelFallbackHealth.title", "Model Fallback")}
       </h4>
+      {mismatchModels.length > 0 && (
+        <p role="alert" className="mb-2 text-xs text-amber-600">
+          {t("modelFallbackHealth.ladderMismatch", {
+            models: mismatchModels.join(", "),
+          })}
+        </p>
+      )}
       <div className="grid gap-2 sm:grid-cols-2">
         {models.map((modelId) => (
           <ModelFallbackHealthRow

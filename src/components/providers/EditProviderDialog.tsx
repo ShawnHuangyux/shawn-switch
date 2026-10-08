@@ -29,6 +29,27 @@ interface EditProviderDialogProps {
   isProxyTakeover?: boolean; // 代理接管模式下不读取 live（避免显示被接管后的代理配置）
 }
 
+/**
+ * 代理接管时会被从 Claude live 配置里剥离/改写的模型 env 键。
+ *
+ * 必须与后端 `CLAUDE_MODEL_OVERRIDE_ENV_KEYS`
+ * （src-tauri/src/services/proxy.rs:32）保持一致：后端删哪些，这里就得护哪些。
+ */
+const CLAUDE_MODEL_ENV_KEYS = [
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_REASONING_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+] as const;
+
 export function EditProviderDialog({
   open,
   provider,
@@ -201,6 +222,35 @@ export function EditProviderDialog({
         .modelCatalog;
       if (dbCatalog !== undefined) {
         return { ...base, modelCatalog: dbCatalog };
+      }
+    }
+
+    // Claude 的模型 env 同理，而且比 Codex 更狠：代理接管投影会**成建制地删掉**
+    // 全部 12 个 CLAUDE_MODEL_OVERRIDE_ENV_KEYS（src-tauri/src/services/proxy.rs:509），
+    // 只把 4 个角色键写成固定别名（claude-sonnet-4-6 等），`ANTHROPIC_MODEL` 永不写回；
+    // 供应商本身没配模型时更是一个键都不写。那是**有意为之的投影**，不是配置本身。
+    // 所以只要 Live 与数据库同时存在，模型 env 一律以数据库 SSOT 为准——否则一旦
+    // isProxyTakeover 拦截没生效（它读的是 proxy_config.enabled 这个可变标志），
+    // 编辑界面就会显示空的默认模型，保存后把数据库里的真值一起清掉。
+    if (
+      appId === "claude" &&
+      liveSettings &&
+      provider?.settingsConfig &&
+      typeof provider.settingsConfig === "object"
+    ) {
+      const dbEnv = (provider.settingsConfig as Record<string, unknown>).env;
+      if (dbEnv && typeof dbEnv === "object") {
+        const liveEnv =
+          base.env && typeof base.env === "object"
+            ? (base.env as Record<string, unknown>)
+            : {};
+        const mergedEnv = { ...liveEnv };
+        for (const key of CLAUDE_MODEL_ENV_KEYS) {
+          const dbValue = (dbEnv as Record<string, unknown>)[key];
+          if (dbValue === undefined) delete mergedEnv[key];
+          else mergedEnv[key] = dbValue;
+        }
+        return { ...base, env: mergedEnv };
       }
     }
 

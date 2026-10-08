@@ -138,16 +138,50 @@ pub async fn get_proxy_config_for_app(
 
 /// 更新指定应用的代理配置
 ///
-/// 更新应用级配置（enabled、auto_failover、超时、熔断器等）
+/// 更新应用级配置（auto_failover、超时、熔断器、模型降级阶梯等）。
+/// **不含 `enabled`** —— 接管开关只能走 `set_proxy_takeover_for_app`。
 #[tauri::command]
 pub async fn update_proxy_config_for_app(
     state: tauri::State<'_, AppState>,
     config: AppProxyConfig,
 ) -> Result<(), String> {
+    update_proxy_config_for_app_internal(state.inner(), config).await
+}
+
+#[cfg_attr(not(feature = "test-hooks"), doc(hidden))]
+pub async fn update_proxy_config_for_app_test_hook(
+    state: &AppState,
+    config: AppProxyConfig,
+) -> Result<(), String> {
+    update_proxy_config_for_app_internal(state, config).await
+}
+
+async fn update_proxy_config_for_app_internal(
+    state: &AppState,
+    config: AppProxyConfig,
+) -> Result<(), String> {
     let db = &state.db;
     let app_type = config.app_type.clone();
     require_proxy_app(&app_type)?;
+    // 阶梯已升为 app 级配置，校验也跟着从 provider 保存路径移到这里。
+    config
+        .model_fallback_ladder
+        .validate()
+        .map_err(|e| e.to_string())?;
     let circuit_config = CircuitBreakerConfig::from(&config);
+
+    // `enabled` 是代理接管开关，归 `set_proxy_takeover_for_app` 管——只有它会在关闭
+    // 接管时把 live 配置恢复回去。本命令的唯一调用方（路由设置面板）只是把读到的值
+    // 原样回传，一旦它手里的是过期值，保存阶梯就会静默把接管关掉。而接管标志一关，
+    // 编辑供应商弹窗就不再拦截「读 live 配置当底稿」，接管投影下 live 的模型 env 是
+    // 被剥掉的，于是默认模型显示为空、再一保存连数据库里的也没了。
+    // 所以这里以数据库现值为准，忽略载荷里的 enabled。
+    let mut config = config;
+    config.enabled = db
+        .get_proxy_config_for_app(&app_type)
+        .await
+        .map_err(|e| e.to_string())?
+        .enabled;
 
     db.update_proxy_config_for_app(config)
         .await

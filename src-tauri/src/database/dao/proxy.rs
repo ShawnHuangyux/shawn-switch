@@ -220,14 +220,15 @@ impl Database {
         let app_type_owned = app_type.to_string();
         let result = {
             let conn = lock_conn!(self.conn);
-            let model_limit_columns =
-                if Self::has_column(&conn, "proxy_config", "max_model_attempts_per_provider")?
-                    && Self::has_column(&conn, "proxy_config", "max_model_fallback_attempts_total")?
-                {
-                    "max_model_attempts_per_provider, max_model_fallback_attempts_total"
-                } else {
-                    "3, 3"
-                };
+            let ladder_columns = if Self::has_column(&conn, "proxy_config", "max_ladder_depth")?
+                && Self::has_column(&conn, "proxy_config", "max_total_attempts")?
+                && Self::has_column(&conn, "proxy_config", "model_fallback_budget_seconds")?
+                && Self::has_column(&conn, "proxy_config", "model_fallback_ladder")?
+            {
+                "max_ladder_depth, max_total_attempts, model_fallback_budget_seconds, model_fallback_ladder"
+            } else {
+                "2, 9, 0, '{}'"
+            };
             let timeout_fallback_column =
                 if Self::has_column(&conn, "proxy_config", "timeout_triggers_model_fallback")? {
                     "timeout_triggers_model_fallback"
@@ -238,7 +239,7 @@ impl Database {
                 &format!("SELECT app_type, enabled, auto_failover_enabled,
                         max_retries, streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                         circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                        circuit_error_rate_threshold, circuit_min_requests, {model_limit_columns}, {timeout_fallback_column}
+                        circuit_error_rate_threshold, circuit_min_requests, {ladder_columns}, {timeout_fallback_column}
                  FROM proxy_config WHERE app_type = ?1"),
                 [app_type],
                 |row| {
@@ -255,9 +256,14 @@ impl Database {
                         circuit_timeout_seconds: row.get::<_, i32>(9)? as u32,
                         circuit_error_rate_threshold: row.get(10)?,
                         circuit_min_requests: row.get::<_, i32>(11)? as u32,
-                        max_model_attempts_per_provider: row.get::<_, i32>(12)? as u32,
-                        max_model_fallback_attempts_total: row.get::<_, i32>(13)? as u32,
-                        timeout_triggers_model_fallback: row.get::<_, i32>(14)? != 0,
+                        max_ladder_depth: row.get::<_, i32>(12)? as u32,
+                        max_total_attempts: row.get::<_, i32>(13)? as u32,
+                        model_fallback_budget_seconds: row.get::<_, i32>(14)? as u32,
+                        // 阶梯是本地写入的 JSON；解析失败时退回空阶梯而不是让整个
+                        // 代理配置读不出来。
+                        model_fallback_ladder: serde_json::from_str(&row.get::<_, String>(15)?)
+                            .unwrap_or_default(),
+                        timeout_triggers_model_fallback: row.get::<_, i32>(16)? != 0,
                     })
                 },
             )
@@ -274,8 +280,10 @@ impl Database {
                     enabled: false,
                     auto_failover_enabled: false,
                     max_retries: 3,
-                    max_model_attempts_per_provider: 3,
-                    max_model_fallback_attempts_total: 3,
+                    max_ladder_depth: 2,
+                    max_total_attempts: 9,
+                    model_fallback_budget_seconds: 0,
+                    model_fallback_ladder: Default::default(),
                     timeout_triggers_model_fallback: false,
                     streaming_first_byte_timeout: 60,
                     streaming_idle_timeout: 120,
@@ -300,27 +308,29 @@ impl Database {
 
         // Some test/import paths open a legacy proxy_config directly without
         // running startup migrations. Keep writes backward-compatible too.
-        let _ = conn.execute(
-            "ALTER TABLE proxy_config ADD COLUMN max_model_attempts_per_provider INTEGER NOT NULL DEFAULT 3",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE proxy_config ADD COLUMN max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3",
-            [],
-        );
-        let _ = conn.execute(
+        for statement in [
+            "ALTER TABLE proxy_config ADD COLUMN max_ladder_depth INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE proxy_config ADD COLUMN max_total_attempts INTEGER NOT NULL DEFAULT 9",
+            "ALTER TABLE proxy_config ADD COLUMN model_fallback_budget_seconds INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE proxy_config ADD COLUMN model_fallback_ladder TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE proxy_config ADD COLUMN timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        ] {
+            let _ = conn.execute(statement, []);
+        }
+
+        let ladder = serde_json::to_string(&config.model_fallback_ladder)
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         conn.execute(
             "UPDATE proxy_config SET
                 enabled = ?2,
                 auto_failover_enabled = ?3,
                 max_retries = ?4,
-                max_model_attempts_per_provider = ?13,
-                max_model_fallback_attempts_total = ?14,
+                max_ladder_depth = ?13,
+                max_total_attempts = ?14,
                 timeout_triggers_model_fallback = ?15,
+                model_fallback_budget_seconds = ?16,
+                model_fallback_ladder = ?17,
                 streaming_first_byte_timeout = ?5,
                 streaming_idle_timeout = ?6,
                 non_streaming_timeout = ?7,
@@ -344,13 +354,15 @@ impl Database {
                 config.circuit_timeout_seconds as i32,
                 config.circuit_error_rate_threshold,
                 config.circuit_min_requests as i32,
-                config.max_model_attempts_per_provider as i32,
-                config.max_model_fallback_attempts_total as i32,
+                config.max_ladder_depth as i32,
+                config.max_total_attempts as i32,
                 if config.timeout_triggers_model_fallback {
                     1
                 } else {
                     0
                 },
+                config.model_fallback_budget_seconds as i32,
+                ladder,
             ],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;

@@ -17,6 +17,16 @@ export interface ProviderSwitchEvent {
   providerId: string;
 }
 
+/** 本次请求被降级到了另一个模型（模型主序扫描的结果）。 */
+export interface ModelFallbackAppliedEvent {
+  appType: AppId;
+  providerId: string;
+  providerName: string;
+  /** 解析出阶梯的那个首选出站模型；未知时为 null */
+  fromModel: string | null;
+  toModel: string;
+}
+
 export interface SwitchResult {
   warnings: string[];
 }

@@ -2,7 +2,7 @@
 
 use crate::app_config::AppType;
 use crate::database::Database;
-use crate::provider::Provider;
+use crate::provider::{ModelFallbackPolicy, Provider};
 use crate::proxy::circuit_breaker::{AllowResult, CircuitBreaker, CircuitBreakerConfig};
 use crate::proxy::ProxyError;
 use serde_json::Value;
@@ -90,11 +90,40 @@ impl ModelBreakerRegistry {
         if let Some(breaker) = self.breakers.read().await.get(&key).cloned() {
             return breaker;
         }
+        // 首次见到这个 (provider, app, model) 时从持久化健康度重建熔断状态，
+        // 让重启后的第一批请求不必把已知打死的模型重新撞一遍。
+        let restored = self.restore_breaker(provider_id, app_type, model_id).await;
         let mut breakers = self.breakers.write().await;
-        breakers
-            .entry(key)
-            .or_insert_with(|| Arc::new(CircuitBreaker::new(self.config.clone())))
-            .clone()
+        breakers.entry(key).or_insert(restored).clone()
+    }
+
+    async fn restore_breaker(
+        &self,
+        provider_id: &str,
+        app_type: &str,
+        model_id: &str,
+    ) -> Arc<CircuitBreaker> {
+        let Ok(health) = self
+            .db
+            .get_model_route_health(provider_id, app_type, model_id)
+            .await
+        else {
+            return Arc::new(CircuitBreaker::new(self.config.clone()));
+        };
+        let since_last_failure = health.last_failure_at.as_deref().and_then(|timestamp| {
+            let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+            (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc))
+                .to_std()
+                .ok()
+        });
+        Arc::new(
+            CircuitBreaker::restored(
+                self.config.clone(),
+                health.consecutive_failures,
+                since_last_failure,
+            )
+            .await,
+        )
     }
 
     pub async fn allow(&self, provider_id: &str, app_type: &str, model_id: &str) -> AllowResult {
@@ -203,6 +232,15 @@ pub fn provider_supports_model_fallback(app_type: &AppType, provider: &Provider)
         // 需先为 ProviderAdapter 增加 endpoint + body 的统一模型覆盖能力。
         return false;
     }
+    // 降级链本身是 app 级全局配置，Provider 侧只保留"是否参与"这一个开关。
+    if !provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.model_fallback_enabled)
+        .unwrap_or(false)
+    {
+        return false;
+    }
     !crate::proxy::providers::is_codex_official_provider(provider)
 }
 
@@ -308,49 +346,74 @@ pub struct RouteAttempt {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RouteAttemptLimits {
-    /// 含 primary；1 等价于关闭模型 fallback。
-    pub max_model_attempts_per_provider: usize,
-    pub max_provider_attempts: usize,
-    /// 单次客户端请求允许的模型降级尝试总数，只统计 ModelFallback。
-    pub max_model_fallback_attempts_total: usize,
+    /// 单个阶梯档位最多扫描多少个 Provider。由 `max_retries + 1` 派生。
+    pub max_provider_sweep_width: usize,
+    /// primary 之下最多下探几档模型；0 等价于关闭模型降级。
+    pub max_ladder_depth: usize,
+    /// 单次客户端请求的尝试总数硬上限（含 primary 档）。
+    pub max_total_attempts: usize,
+    /// 全局挂钟预算。模型主序下最坏情况是 档位数 × 供应商数 次尝试，
+    /// 仅靠次数封顶不够——客户端会先超时。`None` 表示不限制。
+    pub total_budget: Option<std::time::Duration>,
 }
 
 impl Default for RouteAttemptLimits {
     fn default() -> Self {
         Self {
-            max_model_attempts_per_provider: 3,
-            max_provider_attempts: usize::MAX,
-            max_model_fallback_attempts_total: 3,
+            max_provider_sweep_width: usize::MAX,
+            max_ladder_depth: 2,
+            max_total_attempts: 9,
+            total_budget: None,
         }
     }
 }
 
 #[derive(Debug)]
 enum PlannerState {
-    PrimaryPending,
+    /// 待发出当前 (档位, Provider) 组合。
+    Pending,
     WaitingForResult,
-    FallbacksPending,
+    /// 同档位换下一个 Provider。
     AdvanceProvider,
+    /// 当前档位的 Provider 扫描已结束，尝试下探一档。
+    DescendTier,
     Stopped,
 }
 
-/// Provider × 模型候选的懒展开状态机。
+/// 模型主序（广度优先）的懒展开状态机。
 ///
-/// 首次尝试不带模型覆盖；只有调用方把 `AttemptFailure.outbound_model` 通过
-/// `record_failure` 回喂后，planner 才按最终出站模型精确匹配候选链。
+/// 外层游标是模型阶梯档位，内层游标是 Provider：先把**同一个模型**在所有
+/// Provider 上试一遍，全部失败才下探到阶梯的下一档模型并复位 Provider 游标。
+/// 面向多供应商用户——他们不缺供应商，缺的是那个模型，所以跨供应商保住模型
+/// 质量优先于供应商亲和性。
+///
+/// 档位 0 是 primary：不带模型覆盖，由各 Provider 用自己的映射解析出站模型
+/// （即原有的 Provider 故障转移循环）。档位 1..N 才把阶梯里的模型显式覆盖到
+/// 每个 Provider 上。阶梯本身在首次拿到模型级失败时按出站模型解析一次。
 ///
 /// 契约：media / signature / budget 等整流器重试属于单个 RouteAttempt 内部，
-/// 不调用 `record_failure`，也不消耗这里的模型或总尝试计数。
+/// 不调用 `record_failure`，也不消耗这里的任何计数。
 pub struct RouteAttemptPlanner<'a> {
     providers: &'a [Provider],
     app_type: &'a AppType,
+    ladder_source: &'a ModelFallbackPolicy,
     limits: RouteAttemptLimits,
+    started_at: std::time::Instant,
+    /// 档位 1..N 的模型，首次模型级失败时按出站模型解析。
+    ladder: Vec<String>,
+    ladder_resolved: bool,
+    /// 解析出阶梯的那个 primary 出站模型，用于向用户说明"从什么降到了什么"。
+    ladder_primary: Option<String>,
+    /// 0 = primary 档。
+    tier: usize,
     provider_index: usize,
-    provider_attempts: usize,
-    model_fallback_attempts: usize,
+    /// 当前档位已真正发出的尝试数。
+    sweep_count: usize,
+    total_attempts: usize,
+    /// 当前档位是否见过模型级失败。纯 Provider 故障不该触发降级——
+    /// 换个更差的模型救不了挂掉的上游，只会放大重复计费。
+    tier_saw_model_failure: bool,
     state: PlannerState,
-    fallback_models: Vec<String>,
-    next_fallback_index: usize,
     last_attempt: Option<RouteAttempt>,
 }
 
@@ -358,127 +421,140 @@ impl<'a> RouteAttemptPlanner<'a> {
     pub fn new(
         providers: &'a [Provider],
         app_type: &'a AppType,
+        ladder_source: &'a ModelFallbackPolicy,
         limits: RouteAttemptLimits,
     ) -> Self {
         Self {
             providers,
             app_type,
+            ladder_source,
             limits,
+            started_at: std::time::Instant::now(),
+            ladder: Vec::new(),
+            ladder_resolved: false,
+            ladder_primary: None,
+            tier: 0,
             provider_index: 0,
-            provider_attempts: 0,
-            model_fallback_attempts: 0,
-            state: PlannerState::PrimaryPending,
-            fallback_models: Vec::new(),
-            next_fallback_index: 0,
+            sweep_count: 0,
+            total_attempts: 0,
+            tier_saw_model_failure: false,
+            state: PlannerState::Pending,
             last_attempt: None,
         }
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.limits
+            .total_budget
+            .is_some_and(|budget| self.started_at.elapsed() >= budget)
     }
 
     /// 取下一个目标。调用方必须在失败后先调用 `record_failure`；成功后应结束计划。
     pub fn next_attempt(&mut self) -> Option<RouteAttempt> {
         loop {
             match &mut self.state {
-                PlannerState::PrimaryPending => {
-                    if self.provider_index >= self.providers.len()
-                        || self.provider_attempts >= self.limits.max_provider_attempts
+                PlannerState::Pending => {
+                    if self.total_attempts >= self.limits.max_total_attempts
+                        || self.budget_exhausted()
                     {
                         self.state = PlannerState::Stopped;
                         return None;
                     }
+                    if self.provider_index >= self.providers.len()
+                        || self.sweep_count >= self.limits.max_provider_sweep_width
+                    {
+                        self.state = PlannerState::DescendTier;
+                        continue;
+                    }
+                    // 降级档位需要 Provider 支持模型覆盖；不支持的直接跳过，
+                    // 不占用本档的扫描宽度。primary 档不受此限制。
+                    if self.tier > 0
+                        && !provider_supports_model_fallback(
+                            self.app_type,
+                            &self.providers[self.provider_index],
+                        )
+                    {
+                        self.provider_index = self.provider_index.saturating_add(1);
+                        continue;
+                    }
                     let attempt = RouteAttempt {
                         provider_index: self.provider_index,
-                        model_override: None,
-                        kind: if self.provider_index == 0 {
+                        model_override: if self.tier == 0 {
+                            None
+                        } else {
+                            Some(self.ladder[self.tier - 1].clone())
+                        },
+                        kind: if self.tier > 0 {
+                            AttemptKind::ModelFallback
+                        } else if self.provider_index == 0 {
                             AttemptKind::Primary
                         } else {
                             AttemptKind::ProviderFallback
                         },
-                        model_priority: 0,
+                        model_priority: self.tier,
                     };
-                    self.provider_attempts += 1;
-                    self.last_attempt = Some(attempt.clone());
-                    self.state = PlannerState::WaitingForResult;
-                    return Some(attempt);
-                }
-                PlannerState::FallbacksPending => {
-                    if self.next_fallback_index >= self.fallback_models.len()
-                        || self.model_fallback_attempts
-                            >= self.limits.max_model_fallback_attempts_total
-                    {
-                        self.state = PlannerState::AdvanceProvider;
-                        continue;
-                    }
-                    let model_priority = self.next_fallback_index + 1;
-                    let attempt = RouteAttempt {
-                        provider_index: self.provider_index,
-                        model_override: Some(
-                            self.fallback_models[self.next_fallback_index].clone(),
-                        ),
-                        kind: AttemptKind::ModelFallback,
-                        model_priority,
-                    };
-                    self.next_fallback_index += 1;
-                    self.model_fallback_attempts += 1;
+                    self.sweep_count += 1;
+                    self.total_attempts += 1;
                     self.last_attempt = Some(attempt.clone());
                     self.state = PlannerState::WaitingForResult;
                     return Some(attempt);
                 }
                 PlannerState::AdvanceProvider => {
                     self.provider_index = self.provider_index.saturating_add(1);
-                    self.state = PlannerState::PrimaryPending;
+                    self.state = PlannerState::Pending;
+                }
+                PlannerState::DescendTier => {
+                    // 本档只碰到 Provider 级故障时不下探：换更差的模型救不了挂掉的
+                    // 上游，只会多付一份重复计费。
+                    if !self.tier_saw_model_failure
+                        || self.tier >= self.limits.max_ladder_depth
+                        || !self.ladder_resolved
+                        || self.tier >= self.ladder.len()
+                    {
+                        self.state = PlannerState::Stopped;
+                        return None;
+                    }
+                    self.tier += 1;
+                    self.provider_index = 0;
+                    self.sweep_count = 0;
+                    self.tier_saw_model_failure = false;
+                    self.state = PlannerState::Pending;
                 }
                 PlannerState::WaitingForResult | PlannerState::Stopped => return None,
             }
         }
     }
 
-    /// 当前 Provider 是否能为给定的最终出站模型产出至少一个模型 fallback。
-    pub fn can_fallback_model(&self, resolved_outbound_model: Option<&str>) -> bool {
-        self.fallbacks_for_current_provider(resolved_outbound_model)
-            .is_some_and(|models| !models.is_empty())
+    /// 解析出当前阶梯的那个 primary 出站模型。
+    pub fn ladder_primary(&self) -> Option<&str> {
+        self.ladder_primary.as_deref()
     }
 
-    /// 本次规划的目标未真正发出（如熔断器拒绝）：回滚计数并跳到下一个 Provider。
+    /// 本次规划的目标未真正发出（如熔断器拒绝）：回滚计数并跳到同档的下一个 Provider。
+    ///
+    /// 模型主序下相邻尝试落在不同 Provider 上，Provider 熔断与模型熔断的拒绝
+    /// 处理因此收敛为同一件事——都只是"这个 (档位, Provider) 格子不可用"。
     pub fn discard_current_attempt(&mut self) {
         if !matches!(self.state, PlannerState::WaitingForResult) {
             return;
         }
-        let Some(attempt) = self.last_attempt.take() else {
+        if self.last_attempt.take().is_none() {
             return;
-        };
-        match attempt.kind {
-            AttemptKind::Primary | AttemptKind::ProviderFallback => {
-                self.provider_attempts = self.provider_attempts.saturating_sub(1);
-            }
-            AttemptKind::ModelFallback => {
-                self.model_fallback_attempts = self.model_fallback_attempts.saturating_sub(1);
-            }
         }
+        self.sweep_count = self.sweep_count.saturating_sub(1);
+        self.total_attempts = self.total_attempts.saturating_sub(1);
         self.state = PlannerState::AdvanceProvider;
     }
 
-    /// 当前模型候选被其模型熔断器拒绝；不消耗预算，继续同 Provider 的下一模型。
+    /// 当前模型候选被其模型熔断器拒绝：同样只是跳过这个格子。
     pub fn discard_current_model_attempt(&mut self) {
-        if !matches!(self.state, PlannerState::WaitingForResult) {
-            return;
-        }
-        let Some(attempt) = self.last_attempt.take() else {
-            return;
-        };
-        if attempt.kind != AttemptKind::ModelFallback {
-            self.last_attempt = Some(attempt);
-            self.discard_current_attempt();
-            return;
-        }
-        self.model_fallback_attempts = self.model_fallback_attempts.saturating_sub(1);
-        self.state = if self.next_fallback_index < self.fallback_models.len() {
-            PlannerState::FallbacksPending
-        } else {
-            PlannerState::AdvanceProvider
-        };
+        self.discard_current_attempt();
     }
 
-    /// 回喂上一次尝试的失败结果。模型解析前失败或链未命中时失败安全地换 Provider。
+    /// 回喂上一次尝试的失败结果。
+    ///
+    /// 模型级失败只说明"这一家的这个模型不行"，不代表别家也不行——所以先换
+    /// 同档的下一个 Provider，整档扫完才下探阶梯。
     pub fn record_failure(&mut self, scope: FailureScope, resolved_outbound_model: Option<&str>) {
         if !matches!(self.state, PlannerState::WaitingForResult) {
             return;
@@ -492,56 +568,40 @@ impl<'a> RouteAttemptPlanner<'a> {
                 self.state = PlannerState::AdvanceProvider;
             }
             FailureScope::Model => {
-                let Some(last_attempt) = self.last_attempt.as_ref() else {
+                if self.last_attempt.is_none() {
                     self.state = PlannerState::Stopped;
                     return;
-                };
-
-                if last_attempt.kind == AttemptKind::ModelFallback {
-                    self.state = if self.next_fallback_index < self.fallback_models.len() {
-                        PlannerState::FallbacksPending
-                    } else {
-                        PlannerState::AdvanceProvider
-                    };
-                    return;
                 }
-
-                if let Some(models) = self.fallbacks_for_current_provider(resolved_outbound_model) {
-                    self.fallback_models = models;
-                    self.next_fallback_index = 0;
-                    self.state = PlannerState::FallbacksPending;
-                } else {
-                    self.state = PlannerState::AdvanceProvider;
+                self.tier_saw_model_failure = true;
+                // 阶梯按首次观察到的出站模型解析一次，之后对所有 Provider 生效。
+                if !self.ladder_resolved {
+                    if let Some(models) = self.ladder_for(resolved_outbound_model) {
+                        self.ladder = models;
+                        self.ladder_resolved = true;
+                        self.ladder_primary = resolved_outbound_model
+                            .map(|model| model.trim().to_string())
+                            .filter(|model| !model.is_empty());
+                    }
                 }
+                self.state = PlannerState::AdvanceProvider;
             }
         }
     }
 
-    fn fallbacks_for_current_provider(
-        &self,
-        resolved_outbound_model: Option<&str>,
-    ) -> Option<Vec<String>> {
+    /// 从 app 级全局阶梯按最终出站模型解析降级候选。
+    fn ladder_for(&self, resolved_outbound_model: Option<&str>) -> Option<Vec<String>> {
         let model = resolved_outbound_model?.trim();
-        if model.is_empty() || self.limits.max_model_attempts_per_provider <= 1 {
+        if model.is_empty() || self.limits.max_ladder_depth == 0 {
             return None;
         }
-        let provider = self.providers.get(self.provider_index)?;
-        if !provider_supports_model_fallback(self.app_type, provider) {
+        if !self.ladder_source.is_effective() || self.ladder_source.validate().is_err() {
             return None;
         }
-        let policy = provider.meta.as_ref()?.model_fallback.as_ref()?;
-        if !policy.is_effective() || policy.validate().is_err() {
-            return None;
-        }
-        let chain = policy.chain_for(model)?;
-        let max_fallbacks = self
-            .limits
-            .max_model_attempts_per_provider
-            .saturating_sub(1);
+        let chain = self.ladder_source.chain_for(model)?;
         let models = chain
             .fallback_models
             .iter()
-            .take(max_fallbacks)
+            .take(self.limits.max_ladder_depth)
             .map(|candidate| candidate.trim().to_string())
             .collect::<Vec<_>>();
         (!models.is_empty()).then_some(models)
@@ -561,7 +621,8 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn provider(id: &str, policy: Option<ModelFallbackPolicy>) -> Provider {
+    /// `joins` = 该 Provider 是否参与模型降级（阶梯本身是全局的）。
+    fn provider(id: &str, joins: bool) -> Provider {
         let mut provider = Provider::with_id(
             id.to_string(),
             id.to_string(),
@@ -569,13 +630,13 @@ mod tests {
             None,
         );
         provider.meta = Some(ProviderMeta {
-            model_fallback: policy,
+            model_fallback_enabled: Some(joins),
             ..ProviderMeta::default()
         });
         provider
     }
 
-    fn policy(primary: &str, fallbacks: &[&str]) -> ModelFallbackPolicy {
+    fn ladder(primary: &str, fallbacks: &[&str]) -> ModelFallbackPolicy {
         ModelFallbackPolicy {
             enabled: true,
             chains: vec![ModelFallbackChain {
@@ -585,17 +646,55 @@ mod tests {
         }
     }
 
+    fn no_ladder() -> ModelFallbackPolicy {
+        ModelFallbackPolicy::default()
+    }
+
     fn limits() -> RouteAttemptLimits {
         RouteAttemptLimits {
-            max_model_attempts_per_provider: 3,
-            max_provider_attempts: 3,
-            max_model_fallback_attempts_total: 3,
+            max_provider_sweep_width: 3,
+            max_ladder_depth: 2,
+            max_total_attempts: 9,
+            total_budget: None,
         }
+    }
+
+    /// (provider_index, model_override, kind) 三元组，便于断言整条扫描轨迹。
+    fn trace(planner: &mut RouteAttemptPlanner<'_>) -> Vec<(usize, Option<String>, AttemptKind)> {
+        let mut steps = Vec::new();
+        while let Some(attempt) = planner.next_attempt() {
+            let resolved = attempt
+                .model_override
+                .clone()
+                .unwrap_or_else(|| "m1".to_string());
+            steps.push((
+                attempt.provider_index,
+                attempt.model_override.clone(),
+                attempt.kind,
+            ));
+            planner.record_failure(FailureScope::Model, Some(&resolved));
+        }
+        steps
+    }
+
+    #[test]
+    fn capability_requires_the_provider_to_opt_in() {
+        let opted_out = provider("opted-out", false);
+        assert!(!provider_supports_model_fallback(
+            &AppType::Claude,
+            &opted_out
+        ));
+        let mut no_meta = provider("no-meta", true);
+        no_meta.meta = None;
+        assert!(!provider_supports_model_fallback(
+            &AppType::Claude,
+            &no_meta
+        ));
     }
 
     #[test]
     fn capability_rejects_unsupported_and_official_routes() {
-        let third_party = provider("third-party", Some(policy("m1", &["m2"])));
+        let third_party = provider("third-party", true);
         assert!(provider_supports_model_fallback(
             &AppType::Claude,
             &third_party
@@ -617,7 +716,7 @@ mod tests {
             &third_party
         ));
 
-        let mut official = provider("official", Some(policy("m1", &["m2"])));
+        let mut official = provider("official", true);
         official.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.to_string();
         official.category = Some("official".to_string());
         assert!(!provider_supports_model_fallback(
@@ -627,96 +726,102 @@ mod tests {
     }
 
     #[test]
-    fn no_policy_preserves_provider_loop_order() {
+    fn no_ladder_preserves_provider_loop_order() {
         let providers = vec![
-            provider("p1", None),
-            provider("p2", None),
-            provider("p3", None),
+            provider("p1", false),
+            provider("p2", false),
+            provider("p3", false),
         ];
-        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+        let ladder_value = no_ladder();
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
 
-        let first = planner.next_attempt().unwrap();
         assert_eq!(
-            (first.provider_index, first.kind, first.model_override),
-            (0, AttemptKind::Primary, None)
+            trace(&mut planner),
+            vec![
+                (0, None, AttemptKind::Primary),
+                (1, None, AttemptKind::ProviderFallback),
+                (2, None, AttemptKind::ProviderFallback),
+            ]
         );
-        planner.record_failure(FailureScope::Model, Some("m1"));
-        let second = planner.next_attempt().unwrap();
+    }
+
+    /// 广度优先的核心断言：同一个模型先扫完所有 Provider，才降到下一档。
+    #[test]
+    fn model_failures_sweep_all_providers_before_descending_the_ladder() {
+        let providers = vec![
+            provider("p1", true),
+            provider("p2", true),
+            provider("p3", true),
+        ];
+        let ladder_value = ladder("m1", &["m2", "m3"]);
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
+
         assert_eq!(
-            (second.provider_index, second.kind, second.model_override),
-            (1, AttemptKind::ProviderFallback, None)
+            trace(&mut planner),
+            vec![
+                // 档位 0：各家用自己的映射解析 primary。
+                (0, None, AttemptKind::Primary),
+                (1, None, AttemptKind::ProviderFallback),
+                (2, None, AttemptKind::ProviderFallback),
+                // 档位 1：同一个 m2 再扫一遍所有 Provider。
+                (0, Some("m2".into()), AttemptKind::ModelFallback),
+                (1, Some("m2".into()), AttemptKind::ModelFallback),
+                (2, Some("m2".into()), AttemptKind::ModelFallback),
+                // 档位 2。
+                (0, Some("m3".into()), AttemptKind::ModelFallback),
+                (1, Some("m3".into()), AttemptKind::ModelFallback),
+                (2, Some("m3".into()), AttemptKind::ModelFallback),
+            ]
         );
-        planner.record_failure(FailureScope::Model, Some("m1"));
-        let third = planner.next_attempt().unwrap();
-        assert_eq!(
-            (third.provider_index, third.kind, third.model_override),
-            (2, AttemptKind::ProviderFallback, None)
-        );
-        planner.record_failure(FailureScope::Model, Some("m1"));
+    }
+
+    /// 没有模型级失败时不下探：换个更差的模型救不了挂掉的上游，只会重复计费。
+    #[test]
+    fn provider_only_failures_never_descend_the_ladder() {
+        let providers = vec![provider("p1", true), provider("p2", true)];
+        let ladder_value = ladder("m1", &["m2"]);
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
+
+        planner.next_attempt().unwrap();
+        planner.record_failure(FailureScope::Provider, Some("m1"));
+        assert_eq!(planner.next_attempt().unwrap().provider_index, 1);
+        planner.record_failure(FailureScope::Provider, Some("m1"));
         assert!(planner.next_attempt().is_none());
     }
 
+    /// 本档只要见过一次模型级失败就允许下探，哪怕其余几家是 Provider 故障。
     #[test]
-    fn model_failures_walk_chain_then_next_provider() {
-        let providers = vec![
-            provider("p1", Some(policy("m1", &["m2", "m3"]))),
-            provider("p2", Some(policy("n1", &["n2"]))),
-        ];
-        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+    fn one_model_failure_in_a_tier_is_enough_to_descend() {
+        let providers = vec![provider("p1", true), provider("p2", true)];
+        let ladder_value = ladder("m1", &["m2"]);
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
 
-        assert_eq!(planner.next_attempt().unwrap().kind, AttemptKind::Primary);
+        planner.next_attempt().unwrap();
         planner.record_failure(FailureScope::Model, Some("m1"));
-        let m2 = planner.next_attempt().unwrap();
-        assert_eq!(
-            (
-                m2.provider_index,
-                m2.model_override.as_deref(),
-                m2.model_priority
-            ),
-            (0, Some("m2"), 1)
-        );
-        planner.record_failure(FailureScope::Model, Some("m2"));
-        let m3 = planner.next_attempt().unwrap();
-        assert_eq!(
-            (
-                m3.provider_index,
-                m3.model_override.as_deref(),
-                m3.model_priority
-            ),
-            (0, Some("m3"), 2)
-        );
-        planner.record_failure(FailureScope::Model, Some("m3"));
-        let p2 = planner.next_attempt().unwrap();
-        assert_eq!(
-            (p2.provider_index, p2.kind, p2.model_override),
-            (1, AttemptKind::ProviderFallback, None)
-        );
-    }
-
-    #[test]
-    fn provider_failure_skips_remaining_models() {
-        let providers = vec![
-            provider("p1", Some(policy("m1", &["m2", "m3"]))),
-            provider("p2", None),
-        ];
-        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
         planner.next_attempt().unwrap();
         planner.record_failure(FailureScope::Provider, Some("m1"));
-        let next = planner.next_attempt().unwrap();
+
+        let descended = planner.next_attempt().unwrap();
         assert_eq!(
-            (next.provider_index, next.kind, next.model_override),
-            (1, AttemptKind::ProviderFallback, None)
+            (
+                descended.provider_index,
+                descended.model_override.as_deref()
+            ),
+            (0, Some("m2"))
         );
     }
 
     #[test]
     fn request_and_client_abort_stop_permanently() {
         for scope in [FailureScope::Request, FailureScope::ClientAbort] {
-            let providers = vec![
-                provider("p1", Some(policy("m1", &["m2"]))),
-                provider("p2", None),
-            ];
-            let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+            let providers = vec![provider("p1", true), provider("p2", true)];
+            let ladder_value = ladder("m1", &["m2"]);
+            let mut planner =
+                RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
             planner.next_attempt().unwrap();
             planner.record_failure(scope, Some("m1"));
             assert!(planner.next_attempt().is_none());
@@ -724,101 +829,167 @@ mod tests {
         }
     }
 
+    /// 出站模型未知或不在阶梯里时不下探，只把 Provider 扫完。
     #[test]
-    fn missing_or_unknown_resolved_model_fails_safe_to_next_provider() {
+    fn missing_or_unknown_resolved_model_never_descends() {
         for resolved in [None, Some("unknown-model")] {
-            let providers = vec![
-                provider("p1", Some(policy("m1", &["m2"]))),
-                provider("p2", None),
-            ];
-            let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+            let providers = vec![provider("p1", true), provider("p2", true)];
+            let ladder_value = ladder("m1", &["m2"]);
+            let mut planner =
+                RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
             planner.next_attempt().unwrap();
             planner.record_failure(FailureScope::Model, resolved);
             assert_eq!(planner.next_attempt().unwrap().provider_index, 1);
+            planner.record_failure(FailureScope::Model, resolved);
+            assert!(planner.next_attempt().is_none());
         }
     }
 
     #[test]
-    fn one_model_attempt_disables_model_fallback() {
-        let providers = vec![
-            provider("p1", Some(policy("m1", &["m2"]))),
-            provider("p2", None),
-        ];
+    fn zero_ladder_depth_disables_model_fallback() {
+        let providers = vec![provider("p1", true), provider("p2", true)];
+        let ladder_value = ladder("m1", &["m2"]);
         let mut planner = RouteAttemptPlanner::new(
             &providers,
             &AppType::Claude,
+            &ladder_value,
             RouteAttemptLimits {
-                max_model_attempts_per_provider: 1,
+                max_ladder_depth: 0,
                 ..limits()
             },
         );
-        planner.next_attempt().unwrap();
-        planner.record_failure(FailureScope::Model, Some("m1"));
-        assert_eq!(planner.next_attempt().unwrap().provider_index, 1);
+        assert_eq!(
+            trace(&mut planner),
+            vec![
+                (0, None, AttemptKind::Primary),
+                (1, None, AttemptKind::ProviderFallback),
+            ]
+        );
+    }
+
+    /// 不参与降级的 Provider 在降级档位被跳过，且不占用本档的扫描宽度。
+    #[test]
+    fn opted_out_providers_are_skipped_without_consuming_sweep_width() {
+        let providers = vec![
+            provider("p1", true),
+            provider("p2", false),
+            provider("p3", true),
+        ];
+        let ladder_value = ladder("m1", &["m2"]);
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            &AppType::Claude,
+            &ladder_value,
+            RouteAttemptLimits {
+                max_provider_sweep_width: 2,
+                ..limits()
+            },
+        );
+
+        assert_eq!(
+            trace(&mut planner),
+            vec![
+                // 档位 0 受宽度 2 限制，只扫两家。
+                (0, None, AttemptKind::Primary),
+                (1, None, AttemptKind::ProviderFallback),
+                // 档位 1：p2 未参与被跳过，宽度让给 p3。
+                (0, Some("m2".into()), AttemptKind::ModelFallback),
+                (2, Some("m2".into()), AttemptKind::ModelFallback),
+            ]
+        );
+    }
+
+    /// 扫描宽度是**每档**的预算，不是整个请求的 Provider 总额度——
+    /// 否则光扫完 primary 档就会耗光，永远走不到下一档模型。
+    #[test]
+    fn sweep_width_applies_per_tier_not_across_the_whole_request() {
+        let providers = vec![
+            provider("p1", true),
+            provider("p2", true),
+            provider("p3", true),
+        ];
+        let ladder_value = ladder("m1", &["m2"]);
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            &AppType::Claude,
+            &ladder_value,
+            RouteAttemptLimits {
+                max_provider_sweep_width: 2,
+                ..limits()
+            },
+        );
+
+        let steps = trace(&mut planner);
+        assert_eq!(steps.len(), 4);
+        assert!(steps[2].1.as_deref() == Some("m2"));
+    }
+
+    #[test]
+    fn total_attempt_cap_stops_the_sweep() {
+        let providers = vec![
+            provider("p1", true),
+            provider("p2", true),
+            provider("p3", true),
+        ];
+        let ladder_value = ladder("m1", &["m2", "m3"]);
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            &AppType::Claude,
+            &ladder_value,
+            RouteAttemptLimits {
+                max_total_attempts: 4,
+                ..limits()
+            },
+        );
+        assert_eq!(trace(&mut planner).len(), 4);
+    }
+
+    #[test]
+    fn exhausted_wall_clock_budget_stops_the_sweep() {
+        let providers = vec![provider("p1", true), provider("p2", true)];
+        let ladder_value = ladder("m1", &["m2"]);
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            &AppType::Claude,
+            &ladder_value,
+            RouteAttemptLimits {
+                total_budget: Some(std::time::Duration::ZERO),
+                ..limits()
+            },
+        );
+        assert!(planner.next_attempt().is_none());
     }
 
     #[test]
     fn default_limits_do_not_truncate_provider_only_queues() {
         let providers = (0..7)
-            .map(|index| provider(&format!("p{index}"), None))
+            .map(|index| provider(&format!("p{index}"), false))
             .collect::<Vec<_>>();
-        let mut planner =
-            RouteAttemptPlanner::new(&providers, &AppType::Claude, RouteAttemptLimits::default());
-        let mut count = 0;
-        while planner.next_attempt().is_some() {
-            count += 1;
-            planner.record_failure(FailureScope::Model, Some("m1"));
-        }
-        assert_eq!(count, 7);
-    }
-
-    #[test]
-    fn model_fallback_limit_does_not_truncate_provider_queue() {
-        let providers = (0..5)
-            .map(|index| {
-                provider(
-                    &format!("p{index}"),
-                    Some(policy("m1", &["m2", "m3", "m4", "m5"])),
-                )
-            })
-            .collect::<Vec<_>>();
+        let ladder_value = no_ladder();
         let mut planner = RouteAttemptPlanner::new(
             &providers,
             &AppType::Claude,
-            RouteAttemptLimits {
-                max_model_attempts_per_provider: 5,
-                max_provider_attempts: 5,
-                max_model_fallback_attempts_total: 3,
-            },
+            &ladder_value,
+            RouteAttemptLimits::default(),
         );
-        let mut provider_attempts = 0;
-        let mut model_fallback_attempts = 0;
-        while let Some(attempt) = planner.next_attempt() {
-            match attempt.kind {
-                AttemptKind::Primary | AttemptKind::ProviderFallback => provider_attempts += 1,
-                AttemptKind::ModelFallback => model_fallback_attempts += 1,
-            }
-            let resolved = attempt.model_override.as_deref().unwrap_or("m1");
-            planner.record_failure(FailureScope::Model, Some(resolved));
-        }
-        assert_eq!(model_fallback_attempts, 3);
-        assert_eq!(provider_attempts, 5);
+        assert_eq!(trace(&mut planner).len(), 7);
     }
 
     #[test]
-    fn discarded_provider_attempt_rolls_back_budget_and_reaches_third_provider() {
+    fn discarded_attempt_rolls_back_budget_and_reaches_third_provider() {
         let providers = vec![
-            provider("p1", None),
-            provider("p2", None),
-            provider("p3", None),
+            provider("p1", false),
+            provider("p2", false),
+            provider("p3", false),
         ];
+        let ladder_value = no_ladder();
         let mut planner = RouteAttemptPlanner::new(
             &providers,
             &AppType::Claude,
+            &ladder_value,
             RouteAttemptLimits {
-                max_model_attempts_per_provider: 3,
-                max_provider_attempts: 2,
-                max_model_fallback_attempts_total: 3,
+                max_provider_sweep_width: 2,
+                ..limits()
             },
         );
 
@@ -937,22 +1108,24 @@ mod tests {
 
     #[test]
     fn mapped_outbound_model_selects_chain_not_client_alias() {
-        let provider = provider("p1", Some(policy("gpt-5.6-sol", &["glm-5.2"])));
-        let providers = vec![provider];
-        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+        let providers = vec![provider("p1", true)];
+        let ladder_value = ladder("gpt-5.6-sol", &["glm-5.2"]);
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
         planner.next_attempt().unwrap();
         planner.record_failure(FailureScope::Model, Some("gpt-5.6-sol"));
         assert_eq!(
             planner.next_attempt().unwrap().model_override.as_deref(),
             Some("glm-5.2")
         );
+        assert_eq!(planner.ladder_primary(), Some("gpt-5.6-sol"));
     }
 
     #[tokio::test]
     async fn model_breakers_are_isolated_and_persist_model_health() {
         let db = Arc::new(Database::memory().expect("memory database"));
         for id in ["p1", "p2"] {
-            db.save_provider("claude", &provider(id, None))
+            db.save_provider("claude", &provider(id, true))
                 .expect("save provider");
         }
         let registry = ModelBreakerRegistry::with_config(
@@ -993,7 +1166,7 @@ mod tests {
     #[tokio::test]
     async fn model_success_recovers_health_and_half_open_neutral_release_frees_permit() {
         let db = Arc::new(Database::memory().expect("memory database"));
-        db.save_provider("claude", &provider("p1", None))
+        db.save_provider("claude", &provider("p1", true))
             .expect("save provider");
         let registry = ModelBreakerRegistry::with_config(
             db.clone(),
@@ -1026,23 +1199,90 @@ mod tests {
         );
     }
 
+    /// 模型熔断器拒绝某一格时，跳的是**同档的下一个 Provider**，
+    /// 而不是同 Provider 的下一个模型。
     #[test]
-    fn discarded_open_fallback_does_not_skip_remaining_models() {
-        let providers = vec![
-            provider("p1", Some(policy("m1", &["m2", "m3"]))),
-            provider("p2", None),
-        ];
-        let mut planner = RouteAttemptPlanner::new(&providers, &AppType::Claude, limits());
+    fn discarded_open_fallback_moves_to_the_next_provider_in_the_same_tier() {
+        let providers = vec![provider("p1", true), provider("p2", true)];
+        let ladder_value = ladder("m1", &["m2", "m3"]);
+        let mut planner =
+            RouteAttemptPlanner::new(&providers, &AppType::Claude, &ladder_value, limits());
         planner.next_attempt().unwrap();
         planner.record_failure(FailureScope::Model, Some("m1"));
+        planner.next_attempt().unwrap();
+        planner.record_failure(FailureScope::Model, Some("m1"));
+
+        let first_fallback = planner.next_attempt().unwrap();
         assert_eq!(
-            planner.next_attempt().unwrap().model_override.as_deref(),
-            Some("m2")
+            (
+                first_fallback.provider_index,
+                first_fallback.model_override.as_deref()
+            ),
+            (0, Some("m2"))
         );
         planner.discard_current_model_attempt();
+        let second = planner.next_attempt().unwrap();
         assert_eq!(
-            planner.next_attempt().unwrap().model_override.as_deref(),
-            Some("m3")
+            (second.provider_index, second.model_override.as_deref()),
+            (1, Some("m2"))
         );
+    }
+
+    /// 重启后熔断状态必须能从持久化的健康度重建——否则广度优先会把
+    /// "重新撞一遍已知打死的模型"乘以供应商数量。
+    #[tokio::test]
+    async fn breakers_rehydrate_open_state_from_persisted_health() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        db.save_provider("claude", &provider("p1", true))
+            .expect("save provider");
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            timeout_seconds: 600,
+            min_requests: u32::MAX,
+            ..CircuitBreakerConfig::default()
+        };
+
+        // 第一个 registry 把 m1 打到熔断，并落库。
+        let before_restart = ModelBreakerRegistry::with_config(db.clone(), config.clone());
+        for _ in 0..2 {
+            let permit = before_restart.allow("p1", "claude", "m1").await;
+            before_restart
+                .record_failure("p1", "claude", "m1", permit.used_half_open_permit, "dead")
+                .await;
+        }
+        assert!(!before_restart.allow("p1", "claude", "m1").await.allowed);
+
+        // 模拟重启：全新 registry，内存里没有任何熔断器。
+        let after_restart = ModelBreakerRegistry::with_config(db.clone(), config.clone());
+        assert!(!after_restart.allow("p1", "claude", "m1").await.allowed);
+        assert_eq!(
+            after_restart.state("p1", "claude", "m1").await,
+            Some(CircuitState::Open)
+        );
+        // 未受影响的模型不该被牵连。
+        assert!(after_restart.allow("p1", "claude", "m2").await.allowed);
+    }
+
+    /// 冷却期已过的记录重建为可探测状态，不会把恢复了的模型无限期关在门外。
+    #[tokio::test]
+    async fn rehydrated_breaker_probes_again_once_cooldown_elapsed() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        db.save_provider("claude", &provider("p1", true))
+            .expect("save provider");
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_seconds: 0,
+            min_requests: u32::MAX,
+            ..CircuitBreakerConfig::default()
+        };
+
+        let before_restart = ModelBreakerRegistry::with_config(db.clone(), config.clone());
+        let permit = before_restart.allow("p1", "claude", "m1").await;
+        before_restart
+            .record_failure("p1", "claude", "m1", permit.used_half_open_permit, "dead")
+            .await;
+
+        let after_restart = ModelBreakerRegistry::with_config(db.clone(), config);
+        assert!(after_restart.allow("p1", "claude", "m1").await.allowed);
     }
 }

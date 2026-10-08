@@ -142,6 +142,26 @@ pub async fn has_codex_unify_history_backup() -> Result<bool, String> {
     Ok(crate::codex_history_migration::has_codex_official_history_unify_backup())
 }
 
+/// 列出 cc-switch 在覆盖/删除 `~/.codex/auth.json` 之前留下的登录归档，最新在前。
+#[tauri::command]
+pub async fn list_codex_auth_backups(
+) -> Result<Vec<crate::codex_config::CodexAuthBackupInfo>, String> {
+    tauri::async_runtime::spawn_blocking(crate::codex_config::list_codex_auth_backups)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 把指定归档写回 `~/.codex/auth.json`，恢复被覆盖的 Codex 登录。
+#[tauri::command]
+pub async fn restore_codex_auth_backup(file_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::codex_config::restore_codex_auth_backup(&file_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 /// 按迁移备份账本把当时迁入共享桶的官方会话还原回 "openai" 桶。
 /// 由关闭统一会话开关的确认弹窗触发；幂等，可安全重试。
 #[tauri::command]
@@ -524,6 +544,7 @@ mod tests {
                     migrated_state_rows: 7,
                     codex_config_dir: None,
                 }),
+                codex_preserve_official_auth_default_v1: None,
             }),
             ..AppSettings::default()
         };
@@ -577,6 +598,7 @@ mod tests {
                     migrated_state_rows: 2,
                     codex_config_dir: None,
                 }),
+                codex_preserve_official_auth_default_v1: None,
             }),
             ..AppSettings::default()
         };

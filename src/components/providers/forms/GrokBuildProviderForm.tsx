@@ -4,6 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { ModelFallbackOptIn } from "./ModelFallbackOptIn";
 import {
   Form,
   FormControl,
@@ -27,7 +28,6 @@ import type {
   PromptCacheRoutingMode,
   ProviderCategory,
   ProviderMeta,
-  ModelFallbackPolicy,
 } from "@/types";
 import type { ProviderFormProps, ProviderFormValues } from "./ProviderForm";
 import { BasicFormFields } from "./BasicFormFields";
@@ -53,8 +53,6 @@ import {
 } from "@/utils/grokBuildConfig";
 import { resolveProviderIcon } from "@/utils/providerIcon";
 import { GROKBUILD_OFFICIAL_PROVIDER_ID } from "@/utils/providerCapabilities";
-import { ModelFallbackEditor, validateModelFallbackPolicy } from "./ModelFallbackEditor";
-import { buildModelFallbackCandidates } from "./modelFallbackHelpers";
 
 type GrokBuildProviderFormProps = Omit<ProviderFormProps, "appId">;
 
@@ -105,8 +103,8 @@ export function GrokBuildProviderForm({
   const [upstreamModel, setUpstreamModel] = useState(
     initialConfig.upstreamModel ?? initialConfig.model,
   );
-  const [modelFallback, setModelFallback] = useState<ModelFallbackPolicy | undefined>(
-    initialData?.meta?.modelFallback,
+  const [modelFallbackEnabled, setModelFallbackEnabled] = useState<boolean>(
+    initialData?.meta?.modelFallbackEnabled ?? false,
   );
   const [baseUrl, setBaseUrl] = useState(initialConfig.baseUrl);
   const [apiKey, setApiKey] = useState(initialConfig.apiKey);
@@ -307,13 +305,6 @@ export function GrokBuildProviderForm({
   };
 
   const handleSubmit = async (values: ProviderFormData) => {
-    if (category !== "official" && modelFallback) {
-      const validationError = validateModelFallbackPolicy(modelFallback);
-      if (validationError) {
-        toast.error(t(`providerForm.modelFallback.validation.${validationError}`));
-        return;
-      }
-    }
     const name = values.name.trim();
 
     // 官方条目：config 快照原样透传（新增时为空），不做自定义模型字段校验，
@@ -412,7 +403,7 @@ export function GrokBuildProviderForm({
         Number.isInteger(parsedMaxOutputTokens) && parsedMaxOutputTokens > 0
           ? parsedMaxOutputTokens
           : undefined,
-      modelFallback,
+      modelFallbackEnabled,
     };
     if (!providerId && Object.keys(customEndpoints).length > 0) {
       meta.custom_endpoints = customEndpoints;
@@ -431,6 +422,12 @@ export function GrokBuildProviderForm({
 
     await onSubmit(payload);
   };
+
+  // 表单里正在编辑的上游模型就是阶梯的匹配键。
+  const grokOutboundModels = useMemo(
+    () => (upstreamModel.trim() ? [upstreamModel.trim()] : []),
+    [upstreamModel],
+  );
 
   const rawConfigError = validateGrokBuildConfig(rawConfig);
 
@@ -569,12 +566,12 @@ export function GrokBuildProviderForm({
         />
 
         {category !== "official" && (
-          <ModelFallbackEditor
-            value={modelFallback}
-            onChange={setModelFallback}
-            candidates={buildModelFallbackCandidates("grokbuild", undefined, [upstreamModel])}
-            clientModel={profile}
-            localRoutingEnabled
+          <ModelFallbackOptIn
+            id="grokbuild-model-fallback-enabled"
+            appId="grokbuild"
+            enabled={modelFallbackEnabled}
+            onChange={setModelFallbackEnabled}
+            outboundModels={grokOutboundModels}
           />
         )}
 

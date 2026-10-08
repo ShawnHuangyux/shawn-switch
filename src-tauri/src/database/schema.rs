@@ -131,6 +131,10 @@ impl Database {
             max_retries INTEGER NOT NULL DEFAULT 3,
             max_model_attempts_per_provider INTEGER NOT NULL DEFAULT 3,
             max_model_fallback_attempts_total INTEGER NOT NULL DEFAULT 3,
+            max_ladder_depth INTEGER NOT NULL DEFAULT 2,
+            max_total_attempts INTEGER NOT NULL DEFAULT 9,
+            model_fallback_budget_seconds INTEGER NOT NULL DEFAULT 0,
+            model_fallback_ladder TEXT NOT NULL DEFAULT '{}',
             timeout_triggers_model_fallback INTEGER NOT NULL DEFAULT 0,
             streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
             streaming_idle_timeout INTEGER NOT NULL DEFAULT 120, non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
@@ -559,6 +563,11 @@ impl Database {
                         log::info!("迁移数据库从 v17 到 v18（添加模型路由健康状态）");
                         Self::migrate_v17_to_v18(conn)?;
                         Self::set_user_version(conn, 18)?;
+                    }
+                    18 => {
+                        log::info!("迁移数据库从 v18 到 v19（模型降级链上移为 app 级全局阶梯）");
+                        Self::migrate_v18_to_v19(conn)?;
+                        Self::set_user_version(conn, 19)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -1622,6 +1631,152 @@ impl Database {
 
     fn migrate_v17_to_v18(conn: &Connection) -> Result<(), AppError> {
         Self::create_model_route_health_table(conn)
+    }
+
+    /// 模型降级从 Provider 级深度优先改为 app 级广度优先：
+    /// 链上移为全局阶梯，Provider 侧只留参与开关，预算换成新语义。
+    fn migrate_v18_to_v19(conn: &Connection) -> Result<(), AppError> {
+        for statement in [
+            "ALTER TABLE proxy_config ADD COLUMN max_ladder_depth INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE proxy_config ADD COLUMN max_total_attempts INTEGER NOT NULL DEFAULT 9",
+            "ALTER TABLE proxy_config ADD COLUMN model_fallback_budget_seconds INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE proxy_config ADD COLUMN model_fallback_ladder TEXT NOT NULL DEFAULT '{}'",
+        ] {
+            let _ = conn.execute(statement, []);
+        }
+
+        // 旧的「单 Provider 内最多尝试几个模型（含 primary）」直接对应新的阶梯深度。
+        let _ = conn.execute(
+            "UPDATE proxy_config SET max_ladder_depth = MAX(max_model_attempts_per_provider - 1, 0)",
+            [],
+        );
+
+        Self::merge_provider_model_fallback_into_global_ladder(conn)
+    }
+
+    /// 把各 Provider meta 里的降级链合并成每个 app 一份全局阶梯。
+    ///
+    /// 同一 primary 在多家配了不同链时取最长的一条——广度优先下阶梯是共用的，
+    /// 保留信息量最大的那条比任意截断更接近用户原意。
+    fn merge_provider_model_fallback_into_global_ladder(conn: &Connection) -> Result<(), AppError> {
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+
+        // 从很老的版本一路迁上来时，providers 表可能还没建出来。
+        if !Self::table_exists(conn, "providers")? {
+            return Ok(());
+        }
+
+        let rows = {
+            let mut statement = conn
+                .prepare("SELECT id, app_type, meta FROM providers")
+                .map_err(|error| {
+                    AppError::Database(format!("读取 providers meta 失败: {error}"))
+                })?;
+            let mapped = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|error| {
+                    AppError::Database(format!("读取 providers meta 失败: {error}"))
+                })?;
+            let mut collected = Vec::new();
+            for row in mapped {
+                collected.push(row.map_err(|error| {
+                    AppError::Database(format!("读取 providers meta 失败: {error}"))
+                })?);
+            }
+            collected
+        };
+
+        // app_type -> (enabled, primary_model -> fallback_models)
+        let mut ladders: HashMap<String, (bool, HashMap<String, Vec<String>>)> = HashMap::new();
+
+        for (id, app_type, meta_text) in &rows {
+            let Ok(mut meta) = serde_json::from_str::<Value>(meta_text) else {
+                continue;
+            };
+            let Some(policy) = meta
+                .as_object_mut()
+                .and_then(|object| object.remove("modelFallback"))
+            else {
+                continue;
+            };
+
+            let enabled = policy
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let entry = ladders
+                .entry(app_type.clone())
+                .or_insert_with(|| (false, HashMap::new()));
+            entry.0 |= enabled;
+
+            for chain in policy
+                .get("chains")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(primary) = chain.get("primaryModel").and_then(Value::as_str) else {
+                    continue;
+                };
+                let fallbacks = chain
+                    .get("fallbackModels")
+                    .and_then(Value::as_array)
+                    .map(|models| {
+                        models
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let slot = entry.1.entry(primary.to_string()).or_default();
+                if fallbacks.len() > slot.len() {
+                    *slot = fallbacks;
+                }
+            }
+
+            if let Some(object) = meta.as_object_mut() {
+                object.insert("modelFallbackEnabled".to_string(), json!(enabled));
+            }
+            let serialized = serde_json::to_string(&meta).map_err(|error| {
+                AppError::Database(format!("序列化 provider meta 失败: {error}"))
+            })?;
+            conn.execute(
+                "UPDATE providers SET meta = ?1 WHERE id = ?2 AND app_type = ?3",
+                rusqlite::params![serialized, id, app_type],
+            )
+            .map_err(|error| AppError::Database(format!("回写 provider meta 失败: {error}")))?;
+        }
+
+        for (app_type, (enabled, chains)) in ladders {
+            let mut chains = chains.into_iter().collect::<Vec<_>>();
+            chains.sort_by(|left, right| left.0.cmp(&right.0));
+            let ladder = json!({
+                "enabled": enabled,
+                "chains": chains
+                    .into_iter()
+                    .map(|(primary_model, fallback_models)| json!({
+                        "primaryModel": primary_model,
+                        "fallbackModels": fallback_models,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            let serialized = serde_json::to_string(&ladder)
+                .map_err(|error| AppError::Database(format!("序列化全局降级阶梯失败: {error}")))?;
+            let _ = conn.execute(
+                "UPDATE proxy_config SET model_fallback_ladder = ?1 WHERE app_type = ?2",
+                rusqlite::params![serialized, app_type],
+            );
+        }
+
+        Ok(())
     }
 
     /// 插入默认模型定价数据
@@ -3466,6 +3621,76 @@ mod tests {
              VALUES ('pi_session', 'request', 'semantic', 1)",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v18_to_v19_lifts_provider_chains_into_a_global_ladder() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::create_tables_on_conn(&conn)?;
+        // 回到迁移前的形态：链内联在 provider meta 上，全局阶梯列还不存在。
+        for column in [
+            "max_ladder_depth",
+            "max_total_attempts",
+            "model_fallback_budget_seconds",
+            "model_fallback_ladder",
+        ] {
+            conn.execute(
+                &format!("ALTER TABLE proxy_config DROP COLUMN {column}"),
+                [],
+            )?;
+        }
+        conn.execute(
+            "UPDATE proxy_config SET max_model_attempts_per_provider = 3 WHERE app_type = 'claude'",
+            [],
+        )?;
+        // 同一 primary 在两家配了不同长度的链：迁移应保留最长的那条。
+        for (id, fallbacks) in [
+            ("p1", r#"["claude-sonnet"]"#),
+            ("p2", r#"["claude-sonnet","claude-opus"]"#),
+        ] {
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, meta)
+                 VALUES (?1, 'claude', ?1, '{}', ?2)",
+                rusqlite::params![
+                    id,
+                    format!(
+                        r#"{{"modelFallback":{{"enabled":true,"chains":[{{"primaryModel":"claude-haiku","fallbackModels":{fallbacks}}}]}}}}"#
+                    )
+                ],
+            )?;
+        }
+        Database::set_user_version(&conn, 18)?;
+
+        Database::apply_schema_migrations_on_conn(&conn)?;
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+
+        let (depth, ladder): (i64, String) = conn.query_row(
+            "SELECT max_ladder_depth, model_fallback_ladder FROM proxy_config WHERE app_type = 'claude'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // 旧的「单 Provider 内最多 3 个模型（含 primary）」对应新的阶梯深度 2。
+        assert_eq!(depth, 2);
+
+        let ladder: serde_json::Value = serde_json::from_str(&ladder).expect("parse ladder");
+        assert_eq!(ladder["enabled"], true);
+        assert_eq!(ladder["chains"].as_array().expect("chains").len(), 1);
+        assert_eq!(ladder["chains"][0]["primaryModel"], "claude-haiku");
+        assert_eq!(
+            ladder["chains"][0]["fallbackModels"],
+            serde_json::json!(["claude-sonnet", "claude-opus"])
+        );
+
+        // Provider 侧只剩参与开关，内联的链已被移除。
+        let meta: String = conn.query_row(
+            "SELECT meta FROM providers WHERE id = 'p1' AND app_type = 'claude'",
+            [],
+            |row| row.get(0),
+        )?;
+        let meta: serde_json::Value = serde_json::from_str(&meta).expect("parse meta");
+        assert_eq!(meta["modelFallbackEnabled"], true);
+        assert!(meta.get("modelFallback").is_none());
         Ok(())
     }
 }

@@ -1,3 +1,5 @@
+import type { ModelFallbackPolicy } from "@/types";
+
 export interface ProxyConfig {
   listen_address: string;
   listen_port: number;
@@ -142,8 +144,14 @@ export interface AppProxyConfig {
   enabled: boolean;
   autoFailoverEnabled: boolean;
   maxRetries: number;
-  maxModelAttemptsPerProvider: number;
-  maxModelFallbackAttemptsTotal: number;
+  /** primary 之下最多下探几档模型；0 等价于关闭模型降级 */
+  maxLadderDepth: number;
+  /** 单次客户端请求的尝试总数硬上限（含 primary 档） */
+  maxTotalAttempts: number;
+  /** 模型降级的全局挂钟预算（秒）；0 表示不限制 */
+  modelFallbackBudgetSeconds: number;
+  /** app 级模型降级阶梯，对所有参与降级的供应商共用 */
+  modelFallbackLadder: ModelFallbackPolicy;
   timeoutTriggersModelFallback: boolean;
   streamingFirstByteTimeout: number;
   streamingIdleTimeout: number;

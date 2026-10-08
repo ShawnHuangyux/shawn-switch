@@ -124,6 +124,7 @@ export interface ModelFallbackChain {
   fallbackModels?: string[];
 }
 
+/** app 级模型降级阶梯，对所有参与降级的供应商共用。 */
 export interface ModelFallbackPolicy {
   enabled: boolean;
   chains?: ModelFallbackChain[];
@@ -236,8 +237,9 @@ export interface ProviderMeta {
   // long/thinking-heavy responses. When set (>0) it takes precedence over the
   // request value and the default.
   maxOutputTokens?: number;
-  // Provider 内部模型自动降级策略（仅本地代理消费，不写入 Agent live 配置）
-  modelFallback?: ModelFallbackPolicy;
+  // 该供应商是否参与模型自动降级（仅本地代理消费，不写入 Agent live 配置）。
+  // 降级链本身是 app 级全局阶梯，见 AppProxyConfig.modelFallbackLadder。
+  modelFallbackEnabled?: boolean;
   // Custom User-Agent for local proxy routing. Only applied by the local proxy.
   customUserAgent?: string;
   // Local proxy request overrides. Only applied by the local proxy after route transforms.
@@ -310,6 +312,15 @@ export interface VisibleApps {
   openclaw: boolean;
   hermes: boolean;
   pi: boolean;
+}
+
+// 主页面显示的功能模块（Provider / 代理 / 用量为核心功能，不参与开关）
+export interface VisibleModules {
+  skills: boolean;
+  mcp: boolean;
+  prompts: boolean;
+  sessions: boolean;
+  workspace: boolean;
 }
 
 // WebDAV 同步状态
@@ -413,6 +424,9 @@ export interface Settings {
 
   // 主页面显示的应用（默认全部显示）
   visibleApps?: VisibleApps;
+
+  // 主页面显示的功能模块（默认仅保留核心功能）
+  visibleModules?: VisibleModules;
 
   // ===== 设备级目录覆盖 =====
   // 覆盖 Claude Code 配置目录（可选）

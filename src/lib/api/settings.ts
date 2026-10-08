@@ -26,6 +26,16 @@ export interface CodexUnifyHistoryRestoreResult {
   skippedReason?: string;
 }
 
+/** cc-switch 在覆盖/删除 ~/.codex/auth.json 前留下的一份登录归档 */
+export interface CodexAuthBackupInfo {
+  /** 归档文件名，恢复时回传 */
+  fileName: string;
+  /** 归档时间戳（取自文件名） */
+  savedAt: string;
+  /** 归档里那份登录的 ChatGPT 账号 id */
+  accountId?: string;
+}
+
 export interface WebDavSyncResult {
   status: string;
 }
@@ -47,6 +57,16 @@ export const settingsApi = {
   /** 按迁移备份账本把当时迁入共享桶的官方会话还原回 openai 桶（幂等） */
   async restoreCodexUnifiedHistory(): Promise<CodexUnifyHistoryRestoreResult> {
     return await invoke("restore_codex_unified_history");
+  },
+
+  /** cc-switch 在覆盖/删除 ~/.codex/auth.json 前留下的登录归档，最新在前 */
+  async listCodexAuthBackups(): Promise<CodexAuthBackupInfo[]> {
+    return await invoke("list_codex_auth_backups");
+  },
+
+  /** 把指定归档写回 ~/.codex/auth.json，恢复被覆盖的 Codex 登录 */
+  async restoreCodexAuthBackup(fileName: string): Promise<void> {
+    return await invoke("restore_codex_auth_backup", { fileName });
   },
 
   async restart(): Promise<boolean> {

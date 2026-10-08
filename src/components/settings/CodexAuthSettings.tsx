@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { History, KeyRound } from "lucide-react";
+import { History, KeyRound, LifeBuoy } from "lucide-react";
 import { toast } from "sonner";
 import type { SettingsFormState } from "@/hooks/useSettings";
 import { ToggleRow } from "@/components/ui/toggle-row";
+import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { settingsApi } from "@/lib/api";
+import type { CodexAuthBackupInfo } from "@/lib/api/settings";
 
 interface CodexAuthSettingsProps {
   settings: SettingsFormState;
@@ -23,6 +25,50 @@ export function CodexAuthSettings({
   const [showEnableConfirm, setShowEnableConfirm] = useState(false);
   const [showDisableConfirm, setShowDisableConfirm] = useState(false);
   const [hasUnifyBackup, setHasUnifyBackup] = useState(false);
+  const [showPreserveAuthOffConfirm, setShowPreserveAuthOffConfirm] =
+    useState(false);
+  const [authBackups, setAuthBackups] = useState<CodexAuthBackupInfo[]>([]);
+  const [showRestoreAuthConfirm, setShowRestoreAuthConfirm] = useState(false);
+  const [restoringAuth, setRestoringAuth] = useState(false);
+
+  // 归档只在 cc-switch 即将覆盖/删除一份有效登录时产生，通常一个都没有。
+  // 没有归档时整块入口都不显示，避免给正常状态添噪音。
+  const refreshAuthBackups = () => {
+    void settingsApi
+      .listCodexAuthBackups()
+      .then(setAuthBackups)
+      .catch(() => setAuthBackups([]));
+  };
+  useEffect(refreshAuthBackups, []);
+
+  const latestBackup = authBackups[0];
+
+  const handleRestoreAuthBackup = async () => {
+    if (!latestBackup) return;
+    setShowRestoreAuthConfirm(false);
+    setRestoringAuth(true);
+    try {
+      await settingsApi.restoreCodexAuthBackup(latestBackup.fileName);
+      toast.success(t("settings.codexAuthBackupRestored"));
+      refreshAuthBackups();
+    } catch (error) {
+      console.error("Failed to restore Codex auth backup:", error);
+      toast.error(t("settings.codexAuthBackupRestoreFailed"));
+    } finally {
+      setRestoringAuth(false);
+    }
+  };
+
+  // 关掉「保留官方登录」意味着切到第三方时第三方 key 会直接覆盖
+  // ~/.codex/auth.json —— 而 ChatGPT 订阅登录就存在那个文件的同一个槽位里，
+  // 覆盖即销毁。开启方向无损，无需确认。
+  const handlePreserveAuthChange = (checked: boolean) => {
+    if (!checked) {
+      setShowPreserveAuthOffConfirm(true);
+      return;
+    }
+    void onChange({ preserveCodexOfficialAuthOnSwitch: true });
+  };
 
   const handleUnifyHistoryChange = (checked: boolean) => {
     if (checked) {
@@ -99,10 +145,8 @@ export function CodexAuthSettings({
         icon={<KeyRound className="h-4 w-4 text-emerald-500" />}
         title={t("settings.preserveCodexOfficialAuthOnSwitch")}
         description={t("settings.preserveCodexOfficialAuthOnSwitchDescription")}
-        checked={settings.preserveCodexOfficialAuthOnSwitch ?? false}
-        onCheckedChange={(value) =>
-          onChange({ preserveCodexOfficialAuthOnSwitch: value })
-        }
+        checked={settings.preserveCodexOfficialAuthOnSwitch ?? true}
+        onCheckedChange={handlePreserveAuthChange}
       />
 
       <ToggleRow
@@ -111,6 +155,60 @@ export function CodexAuthSettings({
         description={t("settings.unifyCodexSessionHistoryDescription")}
         checked={settings.unifyCodexSessionHistory ?? false}
         onCheckedChange={handleUnifyHistoryChange}
+      />
+
+      {latestBackup ? (
+        <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-card/50 p-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
+              <LifeBuoy className="h-4 w-4 text-amber-500" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-medium leading-none">
+                {t("settings.codexAuthBackupRestore")}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.codexAuthBackupRestoreDescription", {
+                  count: authBackups.length,
+                  savedAt: latestBackup.savedAt,
+                })}
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={restoringAuth}
+            onClick={() => setShowRestoreAuthConfirm(true)}
+          >
+            {t("settings.codexAuthBackupRestoreAction")}
+          </Button>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        isOpen={showRestoreAuthConfirm}
+        title={t("confirm.restoreCodexAuthBackup.title")}
+        message={t("confirm.restoreCodexAuthBackup.message", {
+          savedAt: latestBackup?.savedAt ?? "",
+          account: latestBackup?.accountId ?? "-",
+        })}
+        confirmText={t("confirm.restoreCodexAuthBackup.confirm")}
+        onConfirm={() => void handleRestoreAuthBackup()}
+        onCancel={() => setShowRestoreAuthConfirm(false)}
+      />
+
+      <ConfirmDialog
+        isOpen={showPreserveAuthOffConfirm}
+        title={t("confirm.preserveCodexOfficialAuthOff.title")}
+        message={t("confirm.preserveCodexOfficialAuthOff.message")}
+        variant="destructive"
+        confirmText={t("confirm.preserveCodexOfficialAuthOff.confirm")}
+        onConfirm={() => {
+          setShowPreserveAuthOffConfirm(false);
+          void onChange({ preserveCodexOfficialAuthOnSwitch: false });
+        }}
+        onCancel={() => setShowPreserveAuthOffConfirm(false)}
       />
 
       <ConfirmDialog

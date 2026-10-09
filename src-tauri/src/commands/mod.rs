@@ -10,12 +10,9 @@ mod deeplink;
 mod env;
 mod failover;
 mod global_proxy;
-mod hermes;
 mod import_export;
 mod misc;
 mod model_fetch;
-mod omo;
-mod openclaw;
 mod plugin;
 
 mod provider;
@@ -30,7 +27,6 @@ mod lightweight;
 mod s3_sync;
 mod usage;
 mod webdav_sync;
-mod workspace;
 
 pub use auth::*;
 pub use balance::*;
@@ -42,12 +38,9 @@ pub use deeplink::*;
 pub use env::*;
 pub use failover::*;
 pub use global_proxy::*;
-pub use hermes::*;
 pub use import_export::*;
 pub use misc::*;
 pub use model_fetch::*;
-pub use omo::*;
-pub use openclaw::*;
 pub use plugin::*;
 
 pub use provider::*;
@@ -61,4 +54,3 @@ pub use lightweight::*;
 pub use s3_sync::*;
 pub use usage::*;
 pub use webdav_sync::*;
-pub use workspace::*;

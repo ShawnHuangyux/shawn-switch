@@ -183,27 +183,6 @@ describe("SettingsPage integration", () => {
     expect(getSettings().language).toBe("en");
   });
 
-  it("persists module visibility toggles", async () => {
-    renderDialog();
-
-    await waitFor(() =>
-      expect(screen.getByText("language:zh")).toBeInTheDocument(),
-    );
-
-    const workspaceToggle = await screen.findByLabelText(
-      "settings.moduleVisibility.workspace",
-    );
-
-    // workspace defaults visible
-    expect(workspaceToggle).toBeChecked();
-
-    fireEvent.click(workspaceToggle);
-
-    await waitFor(() =>
-      expect(getSettings().visibleModules?.workspace).toBe(false),
-    );
-  });
-
   it("saves settings and handles restart prompt", async () => {
     renderDialog();
 

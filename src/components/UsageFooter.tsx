@@ -6,7 +6,6 @@ import { useUsageQuery } from "@/lib/query/queries";
 import { UsageData, Provider } from "@/types";
 import { TierBadge } from "@/components/SubscriptionQuotaFooter";
 import type { QuotaTier } from "@/types/subscription";
-import { isAdditiveAppId } from "@/config/appConfig";
 
 interface UsageFooterProps {
   provider: Provider;
@@ -14,7 +13,6 @@ interface UsageFooterProps {
   appId: AppId;
   usageEnabled: boolean; // 是否启用了用量查询
   isCurrent: boolean; // 是否为当前激活的供应商
-  isInConfig?: boolean; // OpenCode: 是否已添加到配置
   inline?: boolean; // 是否内联显示（在按钮左侧）
 }
 
@@ -49,7 +47,6 @@ const UsageFooter: React.FC<UsageFooterProps> = ({
   appId,
   usageEnabled,
   isCurrent,
-  isInConfig = false,
   inline = false,
 }) => {
   const { t } = useTranslation();
@@ -57,9 +54,7 @@ const UsageFooter: React.FC<UsageFooterProps> = ({
     provider.meta?.usage_script?.templateType === "token_plan";
 
   // 统一的用量查询（自动查询仅对当前激活的供应商启用）
-  // 累加模式：使用 isInConfig 代替 isCurrent
-  const shouldAutoQuery = isAdditiveAppId(appId) ? isInConfig : isCurrent;
-  const autoQueryInterval = shouldAutoQuery
+  const autoQueryInterval = isCurrent
     ? provider.meta?.usage_script?.autoQueryInterval || 0
     : 0;
 

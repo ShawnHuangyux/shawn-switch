@@ -95,7 +95,6 @@ describe("useAddProviderMutation", () => {
         category: "official",
       }),
       "claude-desktop",
-      undefined,
     );
     expect(duplicatedProvider.id).toBe("generated-uuid");
     expect(duplicatedProvider.id).not.toBe("claude-desktop-official");
@@ -177,7 +176,6 @@ describe("useAddProviderMutation", () => {
         },
       }),
       "codex",
-      undefined,
     );
     expect(persistedProvider).toEqual(
       expect.objectContaining({
@@ -226,7 +224,6 @@ describe("useAddProviderMutation", () => {
         meta: { providerType: "codex_oauth" },
       }),
       "codex",
-      undefined,
     );
     expect(apiMocks.add).toHaveBeenNthCalledWith(
       2,
@@ -235,62 +232,9 @@ describe("useAddProviderMutation", () => {
         meta: { providerType: "codex_oauth" },
       }),
       "codex",
-      undefined,
     );
     expect(firstProvider.id).toBe("unbound-official-1");
     expect(secondProvider.id).toBe("unbound-official-2");
   });
 
-  it("adds a Pi provider without a separate default-model command", async () => {
-    const { wrapper } = createWrapper();
-    const { result } = renderHook(() => useAddProviderMutation("pi"), {
-      wrapper,
-    });
-
-    const provider = await act(async () =>
-      result.current.mutateAsync({
-        name: "Pi Provider",
-        providerKey: "pi-provider",
-        settingsConfig: {
-          api: "openai-responses",
-          baseUrl: "https://example.com/v1",
-          apiKey: "secret",
-          models: [{ id: "model-a" }],
-        },
-      }),
-    );
-
-    expect(apiMocks.add).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "pi-provider" }),
-      "pi",
-      undefined,
-    );
-    expect(provider.id).toBe("pi-provider");
-  });
-
-  it("reports a Pi provider add failure", async () => {
-    apiMocks.add.mockRejectedValueOnce(new Error("provider add failed"));
-    const { wrapper } = createWrapper();
-    const { result } = renderHook(() => useAddProviderMutation("pi"), {
-      wrapper,
-    });
-
-    await act(async () => {
-      await expect(
-        result.current.mutateAsync({
-          name: "Pi Provider",
-          providerKey: "pi-provider",
-          settingsConfig: { models: [{ id: "model-a" }] },
-        }),
-      ).rejects.toThrow("provider add failed");
-    });
-
-    expect(apiMocks.add).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "pi-provider" }),
-      "pi",
-      undefined,
-    );
-    expect(toastMocks.error).toHaveBeenCalled();
-    expect(toastMocks.warning).not.toHaveBeenCalled();
-  });
 });

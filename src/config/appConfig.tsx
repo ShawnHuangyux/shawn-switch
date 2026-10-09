@@ -1,12 +1,7 @@
 import React from "react";
 import type { AppId } from "@/lib/api/types";
-import type { VisibleApps, VisibleModules } from "@/types";
-import {
-  ClaudeIcon,
-  CodexIcon,
-  GeminiIcon,
-  OpenClawIcon,
-} from "@/components/BrandIcons";
+import type { VisibleApps } from "@/types";
+import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 
 export interface AppConfig {
@@ -22,10 +17,6 @@ export const APP_IDS: AppId[] = [
   "codex",
   "gemini",
   "grokbuild",
-  "opencode",
-  "openclaw",
-  "hermes",
-  "pi",
 ];
 
 export const DEFAULT_VISIBLE_APPS: VisibleApps = {
@@ -34,22 +25,6 @@ export const DEFAULT_VISIBLE_APPS: VisibleApps = {
   codex: true,
   gemini: true,
   grokbuild: true,
-  opencode: true,
-  openclaw: true,
-  hermes: true,
-  pi: true,
-};
-
-export type ModuleId = keyof VisibleModules;
-
-export const MODULE_IDS: ModuleId[] = ["workspace"];
-
-/**
- * Low-frequency management surfaces are hidden by default. Provider
- * switching, the local proxy and usage stay unconditionally available.
- */
-export const DEFAULT_VISIBLE_MODULES: VisibleModules = {
-  workspace: true,
 };
 
 export type ProxyAppId = Extract<
@@ -78,22 +53,6 @@ export function supportsModelFallback(
     (appId === "claude" || appId === "codex" || appId === "grokbuild") &&
     !(appId === "codex" && providerCategory === "official")
   );
-}
-
-export type AdditiveAppId = Extract<
-  AppId,
-  "opencode" | "openclaw" | "hermes" | "pi"
->;
-
-export const ADDITIVE_APP_IDS: AdditiveAppId[] = [
-  "opencode",
-  "openclaw",
-  "hermes",
-  "pi",
-];
-
-export function isAdditiveAppId(appId: string): appId is AdditiveAppId {
-  return (ADDITIVE_APP_IDS as string[]).includes(appId);
 }
 
 export const APP_ICON_MAP: Record<AppId, AppConfig> = {
@@ -143,52 +102,6 @@ export const APP_ICON_MAP: Record<AppId, AppConfig> = {
       "bg-cyan-500/10 ring-1 ring-cyan-500/20 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300",
     badgeClass:
       "bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 border-0 gap-1.5",
-  },
-  opencode: {
-    label: "OpenCode",
-    icon: (
-      <ProviderIcon
-        icon="opencode"
-        name="OpenCode"
-        size={14}
-        showFallback={false}
-      />
-    ),
-    activeClass:
-      "bg-indigo-500/10 ring-1 ring-indigo-500/20 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400",
-    badgeClass:
-      "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 border-0 gap-1.5",
-  },
-  openclaw: {
-    label: "OpenClaw",
-    icon: <OpenClawIcon size={14} />,
-    activeClass:
-      "bg-rose-500/10 ring-1 ring-rose-500/20 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400",
-    badgeClass:
-      "bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 border-0 gap-1.5",
-  },
-  hermes: {
-    label: "Hermes",
-    icon: (
-      <ProviderIcon
-        icon="hermes"
-        name="Hermes"
-        size={14}
-        showFallback={false}
-      />
-    ),
-    activeClass:
-      "bg-violet-500/10 ring-1 ring-violet-500/20 hover:bg-violet-500/20 text-violet-600 dark:text-violet-400",
-    badgeClass:
-      "bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 border-0 gap-1.5",
-  },
-  pi: {
-    label: "Pi",
-    icon: <ProviderIcon icon="pi" name="Pi" size={14} showFallback={false} />,
-    activeClass:
-      "bg-fuchsia-500/10 ring-1 ring-fuchsia-500/20 hover:bg-fuchsia-500/20 text-fuchsia-600 dark:text-fuchsia-400",
-    badgeClass:
-      "bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300 hover:bg-fuchsia-500/20 border-0 gap-1.5",
   },
 };
 

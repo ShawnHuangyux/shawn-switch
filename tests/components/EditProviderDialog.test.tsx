@@ -12,7 +12,6 @@ import type { Provider } from "@/types";
 const apiMocks = vi.hoisted(() => ({
   getCurrent: vi.fn(),
   getLiveProviderSettings: vi.fn(),
-  getOpenClawLiveProvider: vi.fn(),
 }));
 let mockFormReady = true;
 let mockCodexManagedAccountSelected = false;
@@ -24,9 +23,6 @@ vi.mock("@/lib/api", () => ({
   },
   vscodeApi: {
     getLiveProviderSettings: apiMocks.getLiveProviderSettings,
-  },
-  openclawApi: {
-    getLiveProvider: apiMocks.getOpenClawLiveProvider,
   },
 }));
 
@@ -142,7 +138,6 @@ describe("EditProviderDialog", () => {
     submitReadyCallbacks = [];
     apiMocks.getCurrent.mockReset();
     apiMocks.getLiveProviderSettings.mockReset();
-    apiMocks.getOpenClawLiveProvider.mockReset();
   });
 
   it("保留 Codex 数据库中的 modelCatalog，避免 live 配置缺字段时清空模型映射", async () => {
@@ -456,59 +451,17 @@ describe("EditProviderDialog", () => {
     });
   });
 
-  it("编辑 Pi 供应商时保留通用元数据", async () => {
+  it("重新打开编辑表单后忽略上一轮的就绪回调", async () => {
     const provider: Provider = {
-      id: "pi-provider",
-      name: "Pi Provider",
-      settingsConfig: {
-        baseUrl: "https://api.example.com/v1",
-        models: [{ id: "model" }],
-      },
-      meta: {
-        isPartner: true,
-        endpointAutoSelect: true,
-        custom_endpoints: {
-          "https://failover.example.com/v1": {
-            url: "https://failover.example.com/v1",
-            addedAt: 1,
-          },
-        },
-      },
-    };
-    const handleSubmit = vi.fn().mockResolvedValue(undefined);
-
-    render(
-      <EditProviderDialog
-        open
-        provider={provider}
-        onOpenChange={vi.fn()}
-        onSubmit={handleSubmit}
-        appId="pi"
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "common.save" }));
-
-    await waitFor(() => expect(handleSubmit).toHaveBeenCalledTimes(1));
-    expect(handleSubmit.mock.calls[0][0].provider.meta).toMatchObject({
-      isPartner: true,
-    });
-    expect(handleSubmit.mock.calls[0][0]).not.toHaveProperty(
-      "expectedSettingsConfig",
-    );
-  });
-
-  it("重新打开 Pi 编辑表单后忽略上一轮的就绪回调", async () => {
-    const provider: Provider = {
-      id: "pi-provider",
-      name: "Pi Provider",
-      settingsConfig: { models: [{ id: "model" }] },
+      id: "codex-provider",
+      name: "Codex Provider",
+      settingsConfig: { auth: {}, config: "" },
     };
     const props = {
       provider,
       onOpenChange: vi.fn(),
       onSubmit: vi.fn(),
-      appId: "pi" as const,
+      appId: "codex" as const,
     };
     const { rerender } = render(<EditProviderDialog open {...props} />);
 

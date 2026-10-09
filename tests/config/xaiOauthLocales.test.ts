@@ -26,7 +26,6 @@ const requiredKeys = [
   "xaiOauth.loginRequired",
   "managedAuth.selectedAccountNeedsReauth",
   "managedAuth.selectedAccountUnavailable",
-  "providerForm.providerKeyStatusLoading",
   "settings.authCenter.xaiOauthDescription",
 ] as const;
 

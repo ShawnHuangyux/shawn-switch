@@ -7,7 +7,6 @@ import {
   deleteProvider,
   deleteSession,
   getCurrentProviderId,
-  getLiveProviderIds,
   getSessionMessages,
   getProviders,
   listProviders,
@@ -73,20 +72,6 @@ export const handlers = [
     success({ modelFallbackLadder: { enabled: false, chains: [] } }),
   ),
 
-  http.post(`${TAURI_ENDPOINT}/get_opencode_live_provider_ids`, () =>
-    success(getLiveProviderIds("opencode")),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/get_openclaw_live_provider_ids`, () =>
-    success(getLiveProviderIds("openclaw")),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/get_openclaw_default_model`, () =>
-    success({ primary: null, fallback: [] }),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/scan_openclaw_config_health`, () => success([])),
-
   http.post(`${TAURI_ENDPOINT}/switch_provider`, async ({ request }) => {
     const { id, app } = await withJson<{ id: string; app: AppId }>(request);
     const providers = listProviders(app);
@@ -122,10 +107,6 @@ export const handlers = [
     deleteProvider(app, id);
     return success(true);
   }),
-
-  http.post(`${TAURI_ENDPOINT}/remove_provider_from_live_config`, () =>
-    success(true),
-  ),
 
   http.post(`${TAURI_ENDPOINT}/import_default_config`, async () => {
     resetProviderState();
@@ -179,13 +160,6 @@ export const handlers = [
   // Sync current providers live (no-op success)
   http.post(`${TAURI_ENDPOINT}/sync_current_providers_live`, () =>
     success({ success: true }),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/get_pi_current_state`, () =>
-    success({
-      enabledProviderIds: [],
-      defaultProviderId: null,
-    }),
   ),
 
   // Proxy status (for SettingsPage / ProxyPanel hooks)
@@ -319,13 +293,6 @@ export const handlers = [
   // Sync current providers live (no-op success)
   http.post(`${TAURI_ENDPOINT}/sync_current_providers_live`, () =>
     success({ success: true }),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/get_pi_current_state`, () =>
-    success({
-      enabledProviderIds: [],
-      defaultProviderId: null,
-    }),
   ),
 
   // Proxy status (for SettingsPage / ProxyPanel hooks)

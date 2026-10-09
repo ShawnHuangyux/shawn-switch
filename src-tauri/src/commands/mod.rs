@@ -19,7 +19,6 @@ mod openclaw;
 mod pi;
 mod plugin;
 
-mod prompt;
 mod provider;
 mod proxy;
 mod settings;
@@ -53,7 +52,6 @@ pub use openclaw::*;
 pub(crate) use pi::*;
 pub use plugin::*;
 
-pub use prompt::*;
 pub use provider::*;
 pub use proxy::*;
 pub use settings::*;

@@ -6,7 +6,6 @@ use super::utils::decode_base64_param;
 use super::DeepLinkImportRequest;
 use crate::app_config::{McpApps, McpServer};
 use crate::error::AppError;
-use crate::services::McpService;
 use crate::store::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,7 +127,7 @@ pub fn import_mcp_from_deeplink(
             }
         };
 
-        match McpService::upsert_server(state, server) {
+        match state.db.save_mcp_server(&server) {
             Ok(_) => {
                 imported_ids.push(id.clone());
                 log::info!("Successfully imported/updated MCP server: {id}");

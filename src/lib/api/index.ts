@@ -3,7 +3,6 @@ export { piApi } from "./pi";
 export { providersApi, universalProvidersApi } from "./providers";
 export { settingsApi } from "./settings";
 export { backupsApi } from "./settings";
-export { promptsApi } from "./prompts";
 export { skillsApi } from "./skills";
 export { usageApi } from "./usage";
 export { subscriptionApi } from "./subscription";
@@ -18,7 +17,6 @@ export type {
   ProviderSwitchEvent,
   ModelFallbackAppliedEvent,
 } from "./providers";
-export type { Prompt } from "./prompts";
 export type {
   CopilotDeviceCodeResponse,
   CopilotAuthStatus,

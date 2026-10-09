@@ -16,7 +16,6 @@ mod misc;
 mod model_fetch;
 mod omo;
 mod openclaw;
-mod pi;
 mod plugin;
 
 mod provider;
@@ -49,7 +48,6 @@ pub use misc::*;
 pub use model_fetch::*;
 pub use omo::*;
 pub use openclaw::*;
-pub(crate) use pi::*;
 pub use plugin::*;
 
 pub use provider::*;

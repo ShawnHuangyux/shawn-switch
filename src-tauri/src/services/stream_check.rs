@@ -181,7 +181,14 @@ impl StreamCheckService {
             }
             AppType::OpenClaw => Self::extract_openclaw_base_url(provider),
             AppType::Hermes => Self::extract_hermes_base_url(provider),
-            AppType::Pi => crate::pi_config::provider_base_url(&provider.settings_config),
+            AppType::Pi => Err(AppError::localized(
+                "app_retired",
+                format!("该应用已退役，不再受 CC Switch 管理: {}", app_type.as_str()),
+                format!(
+                    "This app is retired and no longer managed: {}",
+                    app_type.as_str()
+                ),
+            )),
             AppType::ClaudeDesktop => ClaudeAdapter::new()
                 .extract_base_url(provider)
                 .map_err(|e| AppError::Message(format!("Failed to extract base_url: {e}"))),

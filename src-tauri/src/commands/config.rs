@@ -135,23 +135,18 @@ pub async fn get_config_status(
 
             Ok(ConfigStatus { exists, path })
         }
-        AppType::Pi => {
-            let config_path = crate::pi_config::get_pi_models_path().map_err(|e| e.to_string())?;
-            let path = crate::pi_config::get_pi_agent_dir()
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .to_string();
-            Ok(ConfigStatus {
-                exists: config_path.exists(),
-                path,
-            })
-        }
+        AppType::Pi => Err(app_retired_message(AppType::Pi.as_str())),
     }
 }
 
 #[tauri::command]
 pub async fn get_claude_code_config_path() -> Result<String, String> {
     Ok(get_claude_settings_path().to_string_lossy().to_string())
+}
+
+/// Retired apps (trim-plan 3) keep their ids for compatibility but expose no config surface.
+fn app_retired_message(app: &str) -> String {
+    format!("该应用已退役，不再受 CC Switch 管理: {app}")
 }
 
 #[tauri::command]
@@ -167,7 +162,7 @@ pub async fn get_config_dir(app: String) -> Result<String, String> {
         AppType::OpenCode => crate::opencode_config::get_opencode_dir(),
         AppType::OpenClaw => crate::openclaw_config::get_openclaw_dir(),
         AppType::Hermes => crate::hermes_config::get_hermes_dir(),
-        AppType::Pi => crate::pi_config::get_pi_agent_dir().map_err(|e| e.to_string())?,
+        AppType::Pi => return Err(app_retired_message(AppType::Pi.as_str())),
     };
 
     Ok(dir.to_string_lossy().to_string())
@@ -186,7 +181,7 @@ pub async fn open_config_folder(handle: AppHandle, app: String) -> Result<bool, 
         AppType::OpenCode => crate::opencode_config::get_opencode_dir(),
         AppType::OpenClaw => crate::openclaw_config::get_openclaw_dir(),
         AppType::Hermes => crate::hermes_config::get_hermes_dir(),
-        AppType::Pi => crate::pi_config::get_pi_agent_dir().map_err(|e| e.to_string())?,
+        AppType::Pi => return Err(app_retired_message(AppType::Pi.as_str())),
     };
 
     if !config_dir.exists() {

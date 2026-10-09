@@ -190,7 +190,7 @@ pub(crate) fn provider_exists_in_live_config(
             .map(|providers| providers.contains_key(provider_id)),
         AppType::Hermes => crate::hermes_config::get_providers()
             .map(|providers| providers.contains_key(provider_id)),
-        AppType::Pi => crate::pi_config::pi_provider_exists(provider_id),
+        AppType::Pi => Ok(false),
         _ => Ok(false),
     }
 }

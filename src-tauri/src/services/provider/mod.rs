@@ -5,7 +5,6 @@
 mod endpoints;
 mod gemini_auth;
 mod live;
-mod pi;
 mod usage;
 
 use indexmap::IndexMap;
@@ -29,8 +28,17 @@ pub use live::{
     update_toml_common_config_snippet,
 };
 
-pub fn import_pi_providers_from_live(state: &AppState) -> Result<usize, AppError> {
-    pi::import_from_live(state)
+/// Retired apps (trim-plan 3) keep their enum variants, DB rows and settings fields for
+/// compatibility, but expose no management actions. Callers get an explicit error, never a panic.
+fn retired_app_error(app_type: &AppType) -> AppError {
+    AppError::localized(
+        "app_retired",
+        format!("该应用已退役，不再受 CC Switch 管理: {}", app_type.as_str()),
+        format!(
+            "This app is retired and no longer managed: {}",
+            app_type.as_str()
+        ),
+    )
 }
 
 // Internal re-exports (pub(crate))
@@ -4273,7 +4281,7 @@ impl ProviderService {
         app_type: AppType,
     ) -> Result<IndexMap<String, Provider>, AppError> {
         if app_type == AppType::Pi {
-            return pi::list(state);
+            return Err(retired_app_error(&app_type));
         }
         state.db.get_all_providers(app_type.as_str())
     }
@@ -4302,7 +4310,7 @@ impl ProviderService {
         add_to_live: bool,
     ) -> Result<bool, AppError> {
         if app_type == AppType::Pi {
-            return pi::add(state, provider, add_to_live);
+            return Err(retired_app_error(&app_type));
         }
 
         let mut provider = provider;
@@ -4420,7 +4428,7 @@ impl ProviderService {
         provider: Provider,
     ) -> Result<bool, AppError> {
         if app_type == AppType::Pi {
-            return pi::update(state, original_id, provider);
+            return Err(retired_app_error(&app_type));
         }
 
         let mut provider = provider;
@@ -4810,21 +4818,13 @@ impl ProviderService {
         Ok(true)
     }
 
-    pub(crate) fn update_pi_usage_script(
-        state: &AppState,
-        id: &str,
-        script: crate::provider::UsageScript,
-    ) -> Result<bool, AppError> {
-        pi::update_usage_script(state, id, script)
-    }
-
     /// Delete a provider
     ///
     /// 同时检查本地 settings 和数据库的当前供应商，防止删除任一端正在使用的供应商。
     /// 对于累加模式应用（OpenCode, OpenClaw），可以随时删除任意供应商，同时从 live 配置中移除。
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
         if app_type == AppType::Pi {
-            return pi::delete(state, id);
+            return Err(retired_app_error(&app_type));
         }
 
         // Additive mode apps - no current provider concept
@@ -4899,7 +4899,7 @@ impl ProviderService {
         id: &str,
     ) -> Result<(), AppError> {
         if app_type == AppType::Pi {
-            return pi::remove(state, id);
+            return Err(retired_app_error(&app_type));
         }
 
         match app_type {
@@ -4967,7 +4967,7 @@ impl ProviderService {
     ///    e. Sync MCP configuration
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
         if app_type == AppType::Pi {
-            return pi::enable(state, id);
+            return Err(retired_app_error(&app_type));
         }
 
         // Check if provider exists
@@ -6350,7 +6350,7 @@ impl ProviderService {
                 }
             }
             AppType::Pi => {
-                crate::pi_config::validate_provider_node(&provider.id, &provider.settings_config)?;
+                // Retired app (trim-plan 3): no managed live config to validate.
             }
         }
 

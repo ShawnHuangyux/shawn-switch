@@ -26,7 +26,16 @@ pub fn prompt_file_path(app: &AppType) -> Result<PathBuf, AppError> {
         AppType::OpenCode => get_opencode_dir(),
         AppType::OpenClaw => get_openclaw_dir(),
         AppType::Hermes => crate::hermes_config::get_hermes_dir(),
-        AppType::Pi => crate::pi_config::get_pi_agent_dir()?,
+        AppType::Pi => {
+            return Err(AppError::localized(
+                "app_retired",
+                format!("该应用已退役，不再受 CC Switch 管理: {}", app.as_str()),
+                format!(
+                    "This app is retired and no longer managed: {}",
+                    app.as_str()
+                ),
+            ))
+        }
         AppType::ClaudeDesktop => unreachable!("handled above"),
     };
 
@@ -71,16 +80,6 @@ mod tests {
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
             Some("SOUL.md")
-        );
-    }
-
-    #[test]
-    fn pi_prompt_file_uses_agents_md() {
-        let path = prompt_file_path(&AppType::Pi).expect("Pi prompt path");
-
-        assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("AGENTS.md")
         );
     }
 }

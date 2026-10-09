@@ -3,14 +3,9 @@
 //! This module implements the ccswitch:// protocol for importing configurations
 //! via deep links. Supports importing:
 //! - Provider configurations (Claude/Codex/Gemini)
-//! - MCP server configurations
-//! - Prompts
-//! - Skills
 //!
 
-mod mcp;
 mod parser;
-mod prompt;
 mod provider;
 mod utils;
 
@@ -20,9 +15,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 // Re-export public API
-pub use mcp::import_mcp_from_deeplink;
 pub use parser::parse_deeplink_url;
-pub use prompt::import_prompt_from_deeplink;
 pub use provider::{import_provider_from_deeplink, parse_and_merge_config};
 
 /// Deep link import request model

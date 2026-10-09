@@ -1523,7 +1523,7 @@ pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
     let mut failures = Vec::new();
 
     // Sync providers based on mode
-    for app_type in AppType::all() {
+    for app_type in AppType::active() {
         if matches!(app_type, AppType::Pi) {
             continue;
         }

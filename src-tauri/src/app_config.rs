@@ -466,10 +466,29 @@ impl AppType {
     /// - Additive mode (true): Providers coexist in native config and can be enabled independently
     ///   (OpenCode, OpenClaw, Hermes, Pi)
     pub fn is_additive_mode(&self) -> bool {
+        self.is_retired()
+    }
+
+    /// Retired apps keep their enum variants, DB rows, settings fields and serde/FromStr
+    /// parsing for compatibility, but no interactive management surface remains.
+    /// The startup/runtime loops must use `active()` to avoid touching their config dirs.
+    pub fn is_retired(&self) -> bool {
         matches!(
             self,
             AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi
         )
+    }
+
+    /// Applications still actively managed by CC Switch.
+    pub fn active() -> impl Iterator<Item = AppType> {
+        [
+            AppType::Claude,
+            AppType::ClaudeDesktop,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::GrokBuild,
+        ]
+        .into_iter()
     }
 
     pub fn supports_local_proxy(&self) -> bool {

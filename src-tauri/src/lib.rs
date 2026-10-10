@@ -1291,10 +1291,6 @@ pub fn run() {
             commands::import_from_deeplink,
             commands::import_from_deeplink_unified,
             update_tray_menu,
-            // Environment variable management
-            commands::check_env_conflicts,
-            commands::delete_env_vars,
-            commands::restore_env_backup,
             // Auto launch
             commands::set_auto_launch,
             commands::get_auto_launch_status,
@@ -1359,11 +1355,6 @@ pub fn run() {
             commands::stream_check_all_providers,
             commands::get_stream_check_config,
             commands::save_stream_check_config,
-            // Session manager
-            commands::get_tool_versions,
-            commands::run_tool_lifecycle_action,
-            commands::probe_tool_installations,
-            // Provider terminal
             // Universal Provider management
             commands::get_universal_providers,
             commands::get_universal_provider,

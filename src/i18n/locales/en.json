@@ -17,7 +17,6 @@
     "about": "About",
     "version": "Version",
     "loading": "Loading...",
-    "notInstalled": "Not installed",
     "success": "Success",
     "error": "Error",
     "unknown": "Unknown",
@@ -29,15 +28,12 @@
     "copy": "Copy",
     "view": "View",
     "back": "Back",
-    "refresh": "Refresh",
-    "refreshing": "Refreshing...",
     "import": "Import",
     "all": "All",
     "search": "Search",
     "reset": "Reset",
     "actions": "Actions",
     "deleting": "Deleting...",
-    "auto": "Auto",
     "enabled": "Enabled",
     "notSet": "Not Set"
   },
@@ -743,48 +739,6 @@
     "viewCurrentReleaseNotes": "View current version release notes",
     "officialWebsite": "Official Website",
     "github": "GitHub",
-    "manualInstallCommands": "Manual Install Commands",
-    "oneClickInstallHint": "Install or upgrade Claude Code / Codex / Gemini CLI / OpenCode / OpenClaw / Hermes / Pi",
-    "localEnvCheck": "Local environment check",
-    "updateAllTools": "Update All ({{count}})",
-    "currentVersion": "Current Version",
-    "latestVersion": "Latest Version",
-    "updateAvailableShort": "Update",
-    "toolInstall": "Install",
-    "toolUpdate": "Update",
-    "toolReady": "Ready",
-    "toolActionDone": "{{action}} completed for {{count}} tool(s)",
-    "toolActionPartial": "{{action}} succeeded for {{succeeded}}, failed for {{failed}}",
-    "toolActionFailed": "Install/update command failed",
-    "toolNotRunnable": "Installed but not runnable (no version detected)",
-    "toolActionVersionUnchangedTitle": "Version did not change",
-    "toolActionVersionUnchanged": "Still on {{version}} (latest: {{latest}}). The updater may have reported success without applying the update.",
-    "toolActionInstalledNotRunnable": "Installed, but it can't run in the current environment — please check",
-    "installedNotRunnable": "Installed · can't run",
-    "toolCheckEnv": "Check environment",
-    "toolDiagnose": "Diagnose installs",
-    "toolDiagnosing": "Diagnosing…",
-    "toolConflictTitle": "Multiple installations detected",
-    "toolConflictHint": "The command line uses the one marked Default; an upgrade may have written to another.",
-    "toolConflictDefault": "Default",
-    "toolConflictNotRunnable": "can't run",
-    "toolDiagnoseNoConflict": "No conflicting installations found",
-    "toolDiagnoseFailed": "Diagnosis failed",
-    "toolUpgradeConfirmTitle": "Confirm upgrade target",
-    "toolUpgradeConfirmHint": "Multiple installations detected. This upgrade won't update all of them; refer to each tool below for what it actually targets.",
-    "toolUpgradeWillRun": "Will run:",
-    "toolUpgradeConfirmBtn": "Confirm upgrade",
-    "toolUpgradeUnanchoredHint": "Can't determine which install your command line uses; will run the default upgrade command (may install to the first npm on PATH).",
-    "envBadge": {
-      "wsl": "WSL",
-      "windows": "Win",
-      "macos": "macOS",
-      "linux": "Linux"
-    },
-    "wslShell": "Shell",
-    "wslShellFlag": "Flag",
-    "installCommandsCopied": "Install commands copied",
-    "installCommandsCopyFailed": "Copy failed, please copy manually.",
     "importFailedError": "Import config failed: {{message}}",
     "exportFailedError": "Export config failed:",
     "restartRequired": "Restart Required",
@@ -1654,45 +1608,6 @@
     "customDescription": "Manually configure provider, requires complete configuration",
     "officialDescription": "Official login, no API Key required",
     "presetDescription": "Use preset configuration, only API Key required"
-  },
-  "env": {
-    "warning": {
-      "title": "Environment Variable Conflicts Detected",
-      "description": "Found {{count}} environment variables that may override your configuration"
-    },
-    "actions": {
-      "expand": "View Details",
-      "collapse": "Collapse",
-      "selectAll": "Select All",
-      "clearSelection": "Clear Selection",
-      "deleteSelected": "Delete Selected ({{count}})",
-      "deleting": "Deleting..."
-    },
-    "field": {
-      "value": "Value",
-      "source": "Source"
-    },
-    "source": {
-      "userRegistry": "User Environment Variable (Registry)",
-      "systemRegistry": "System Environment Variable (Registry)",
-      "systemEnv": "System Environment Variable"
-    },
-    "delete": {
-      "success": "Environment variables deleted successfully",
-      "error": "Failed to delete environment variables"
-    },
-    "backup": {
-      "location": "Backup location: {{path}}"
-    },
-    "confirm": {
-      "title": "Confirm Delete Environment Variables",
-      "message": "Are you sure you want to delete {{count}} environment variable(s)?",
-      "backupNotice": "A backup will be created automatically before deletion. You can restore it later. Changes take effect after restarting the application or terminal.",
-      "confirm": "Confirm Delete"
-    },
-    "error": {
-      "noSelection": "Please select environment variables to delete"
-    }
   },
   "deeplink": {
     "confirmImport": "Confirm Import Provider",

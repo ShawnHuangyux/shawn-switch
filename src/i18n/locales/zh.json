@@ -17,7 +17,6 @@
     "about": "关于",
     "version": "版本",
     "loading": "加载中...",
-    "notInstalled": "未安装",
     "success": "成功",
     "error": "错误",
     "unknown": "未知",
@@ -29,15 +28,12 @@
     "copy": "复制",
     "view": "查看",
     "back": "返回",
-    "refresh": "刷新",
-    "refreshing": "刷新中...",
     "import": "导入",
     "all": "全部",
     "search": "查询",
     "reset": "重置",
     "actions": "操作",
     "deleting": "删除中...",
-    "auto": "自动",
     "enabled": "已开启",
     "notSet": "未设置"
   },
@@ -743,48 +739,6 @@
     "viewCurrentReleaseNotes": "查看当前版本更新日志",
     "officialWebsite": "官方网站",
     "github": "GitHub",
-    "manualInstallCommands": "手动安装命令",
-    "oneClickInstallHint": "安装或升级 Claude Code / Codex / Gemini CLI / OpenCode / OpenClaw / Hermes / Pi",
-    "localEnvCheck": "本地环境检查",
-    "updateAllTools": "全部升级（{{count}}）",
-    "currentVersion": "当前版本",
-    "latestVersion": "最新版本",
-    "updateAvailableShort": "可升级",
-    "toolInstall": "安装",
-    "toolUpdate": "升级",
-    "toolReady": "已就绪",
-    "toolActionDone": "{{count}} 个工具{{action}}完成",
-    "toolActionPartial": "{{succeeded}} 个{{action}}成功，{{failed}} 个失败",
-    "toolActionFailed": "安装/升级命令执行失败",
-    "toolNotRunnable": "已安装但无法运行（未探测到版本）",
-    "toolActionVersionUnchangedTitle": "版本没有变化",
-    "toolActionVersionUnchanged": "仍是 {{version}}（最新：{{latest}}）。上游升级器可能报告成功但没有实际更新。",
-    "toolActionInstalledNotRunnable": "已安装，但当前环境无法运行，请检查",
-    "installedNotRunnable": "已安装·无法运行",
-    "toolCheckEnv": "请检查运行环境",
-    "toolDiagnose": "诊断安装冲突",
-    "toolDiagnosing": "诊断中…",
-    "toolConflictTitle": "检测到多处安装",
-    "toolConflictHint": "命令行实际使用标「默认」的那处；升级可能写到了别处。",
-    "toolConflictDefault": "默认",
-    "toolConflictNotRunnable": "无法运行",
-    "toolDiagnoseNoConflict": "未发现安装冲突",
-    "toolDiagnoseFailed": "诊断失败",
-    "toolUpgradeConfirmTitle": "确认升级位置",
-    "toolUpgradeConfirmHint": "检测到多处安装。本次升级不会全部更新，具体作用的位置以下方各项为准。",
-    "toolUpgradeWillRun": "将执行：",
-    "toolUpgradeConfirmBtn": "确认升级",
-    "toolUpgradeUnanchoredHint": "无法确定命令行实际使用哪处，将执行默认升级命令（可能装到 PATH 上第一个 npm）。",
-    "envBadge": {
-      "wsl": "WSL",
-      "windows": "Win",
-      "macos": "macOS",
-      "linux": "Linux"
-    },
-    "wslShell": "Shell",
-    "wslShellFlag": "标志",
-    "installCommandsCopied": "安装命令已复制",
-    "installCommandsCopyFailed": "复制失败，请手动复制。",
     "importFailedError": "导入配置失败：{{message}}",
     "exportFailedError": "导出配置失败:",
     "restartRequired": "需要重启应用",
@@ -1654,45 +1608,6 @@
     "customDescription": "手动配置供应商，需要填写完整的配置信息",
     "officialDescription": "官方登录，不需要填写 API Key",
     "presetDescription": "使用预设配置，只需填写 API Key"
-  },
-  "env": {
-    "warning": {
-      "title": "检测到系统环境变量冲突",
-      "description": "发现 {{count}} 个环境变量可能会覆盖您的配置"
-    },
-    "actions": {
-      "expand": "查看详情",
-      "collapse": "收起",
-      "selectAll": "全选",
-      "clearSelection": "取消选择",
-      "deleteSelected": "删除选中 ({{count}})",
-      "deleting": "删除中..."
-    },
-    "field": {
-      "value": "值",
-      "source": "来源"
-    },
-    "source": {
-      "userRegistry": "用户环境变量 (注册表)",
-      "systemRegistry": "系统环境变量 (注册表)",
-      "systemEnv": "系统环境变量"
-    },
-    "delete": {
-      "success": "环境变量已成功删除",
-      "error": "删除环境变量失败"
-    },
-    "backup": {
-      "location": "备份位置: {{path}}"
-    },
-    "confirm": {
-      "title": "确认删除环境变量",
-      "message": "确定要删除 {{count}} 个环境变量吗？",
-      "backupNotice": "删除前将自动备份,您可以稍后恢复。删除后需要重启应用或终端才能生效。",
-      "confirm": "确认删除"
-    },
-    "error": {
-      "noSelection": "请选择要删除的环境变量"
-    }
   },
   "deeplink": {
     "confirmImport": "确认导入供应商配置",

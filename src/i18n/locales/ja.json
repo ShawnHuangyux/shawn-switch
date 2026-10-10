@@ -17,7 +17,6 @@
     "about": "バージョン情報",
     "version": "バージョン",
     "loading": "読み込み中...",
-    "notInstalled": "未インストール",
     "success": "成功",
     "error": "エラー",
     "unknown": "不明",
@@ -29,15 +28,12 @@
     "copy": "コピー",
     "view": "表示",
     "back": "戻る",
-    "refresh": "更新",
-    "refreshing": "更新中...",
     "import": "インポート",
     "all": "すべて",
     "search": "検索",
     "reset": "リセット",
     "actions": "操作",
     "deleting": "削除中...",
-    "auto": "自動",
     "enabled": "有効",
     "notSet": "未設定"
   },
@@ -743,48 +739,6 @@
     "viewCurrentReleaseNotes": "現在のバージョンのリリースノートを見る",
     "officialWebsite": "公式サイト",
     "github": "GitHub",
-    "manualInstallCommands": "手動インストールコマンド",
-    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / OpenCode / OpenClaw / Hermes / Pi をインストールまたは更新",
-    "localEnvCheck": "ローカル環境チェック",
-    "updateAllTools": "すべて更新（{{count}}）",
-    "currentVersion": "現在のバージョン",
-    "latestVersion": "最新バージョン",
-    "updateAvailableShort": "更新あり",
-    "toolInstall": "インストール",
-    "toolUpdate": "更新",
-    "toolReady": "準備完了",
-    "toolActionDone": "{{count}} 個のツールの{{action}}が完了しました",
-    "toolActionPartial": "{{succeeded}} 個成功、{{failed}} 個失敗（{{action}}）",
-    "toolActionFailed": "インストール/更新コマンドの実行に失敗しました",
-    "toolNotRunnable": "インストール済みですが実行できません（バージョン未検出）",
-    "toolActionVersionUnchangedTitle": "バージョンは変わりませんでした",
-    "toolActionVersionUnchanged": "現在も {{version}}（最新: {{latest}}）です。アップデーターが成功を報告しても実際には更新されていない可能性があります。",
-    "toolActionInstalledNotRunnable": "インストールされましたが、現在の環境では実行できません。確認してください",
-    "installedNotRunnable": "インストール済み・実行不可",
-    "toolCheckEnv": "実行環境を確認",
-    "toolDiagnose": "インストールを診断",
-    "toolDiagnosing": "診断中…",
-    "toolConflictTitle": "複数のインストールを検出",
-    "toolConflictHint": "コマンドラインは「既定」のものを使用します。更新が別の場所に適用された可能性があります。",
-    "toolConflictDefault": "既定",
-    "toolConflictNotRunnable": "実行不可",
-    "toolDiagnoseNoConflict": "競合するインストールは見つかりませんでした",
-    "toolDiagnoseFailed": "診断に失敗しました",
-    "toolUpgradeConfirmTitle": "アップグレード先の確認",
-    "toolUpgradeConfirmHint": "複数のインストールを検出しました。今回のアップグレードはすべてを更新するわけではありません。実際に作用する箇所は下記の各項目をご確認ください。",
-    "toolUpgradeWillRun": "実行内容：",
-    "toolUpgradeConfirmBtn": "アップグレードを実行",
-    "toolUpgradeUnanchoredHint": "コマンドラインが実際に使用する箇所を特定できません。既定のアップグレードコマンドを実行します（PATH 上の最初の npm にインストールされる場合があります）。",
-    "envBadge": {
-      "wsl": "WSL",
-      "windows": "Win",
-      "macos": "macOS",
-      "linux": "Linux"
-    },
-    "wslShell": "Shell",
-    "wslShellFlag": "フラグ",
-    "installCommandsCopied": "インストールコマンドをコピーしました",
-    "installCommandsCopyFailed": "コピーに失敗しました。手動でコピーしてください。",
     "importFailedError": "設定のインポートに失敗しました: {{message}}",
     "exportFailedError": "設定のエクスポートに失敗しました:",
     "restartRequired": "再起動が必要です",
@@ -1654,45 +1608,6 @@
     "customDescription": "手動で設定。完全な構成が必要",
     "officialDescription": "公式ログイン。API Key 不要",
     "presetDescription": "プリセットを使用。API Key だけ入力すれば OK"
-  },
-  "env": {
-    "warning": {
-      "title": "競合する環境変数を検出しました",
-      "description": "設定を上書きする可能性のある環境変数を {{count}} 件見つけました"
-    },
-    "actions": {
-      "expand": "詳細を表示",
-      "collapse": "折りたたむ",
-      "selectAll": "すべて選択",
-      "clearSelection": "選択を解除",
-      "deleteSelected": "選択 {{count}} 件を削除",
-      "deleting": "削除中..."
-    },
-    "field": {
-      "value": "値",
-      "source": "ソース"
-    },
-    "source": {
-      "userRegistry": "ユーザー環境変数（レジストリ）",
-      "systemRegistry": "システム環境変数（レジストリ）",
-      "systemEnv": "システム環境変数"
-    },
-    "delete": {
-      "success": "環境変数を削除しました",
-      "error": "環境変数の削除に失敗しました"
-    },
-    "backup": {
-      "location": "バックアップ場所: {{path}}"
-    },
-    "confirm": {
-      "title": "環境変数を削除しますか？",
-      "message": "{{count}} 件の環境変数を削除してもよろしいですか？",
-      "backupNotice": "削除前に自動バックアップを作成します。後で復元できます。再起動またはターミナル再起動後に反映されます。",
-      "confirm": "削除を確認"
-    },
-    "error": {
-      "noSelection": "削除する環境変数を選択してください"
-    }
   },
   "deeplink": {
     "confirmImport": "プロバイダーのインポートを確認",

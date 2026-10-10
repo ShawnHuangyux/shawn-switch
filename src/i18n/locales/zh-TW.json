@@ -17,7 +17,6 @@
     "about": "關於",
     "version": "版本",
     "loading": "載入中...",
-    "notInstalled": "未安裝",
     "success": "成功",
     "error": "錯誤",
     "unknown": "未知",
@@ -29,15 +28,12 @@
     "copy": "複製",
     "view": "檢視",
     "back": "返回",
-    "refresh": "重新整理",
-    "refreshing": "重新整理中...",
     "import": "匯入",
     "all": "全部",
     "search": "搜尋",
     "reset": "重設",
     "actions": "操作",
     "deleting": "刪除中...",
-    "auto": "自動",
     "enabled": "已啟用",
     "notSet": "未設定"
   },
@@ -743,48 +739,6 @@
     "viewCurrentReleaseNotes": "檢視目前版本更新日誌",
     "officialWebsite": "官方網站",
     "github": "GitHub",
-    "manualInstallCommands": "手動安裝指令",
-    "oneClickInstallHint": "安裝或更新 Claude Code / Codex / Gemini CLI / OpenCode / OpenClaw / Hermes / Pi",
-    "localEnvCheck": "本地環境檢查",
-    "updateAllTools": "全部更新（{{count}}）",
-    "currentVersion": "目前版本",
-    "latestVersion": "最新版本",
-    "updateAvailableShort": "可更新",
-    "toolInstall": "安裝",
-    "toolUpdate": "更新",
-    "toolReady": "已就緒",
-    "toolActionDone": "{{count}} 個工具{{action}}完成",
-    "toolActionPartial": "{{succeeded}} 個{{action}}成功，{{failed}} 個失敗",
-    "toolActionFailed": "安裝/更新指令執行失敗",
-    "toolNotRunnable": "已安裝但無法執行（未偵測到版本）",
-    "toolActionVersionUnchangedTitle": "版本未變更",
-    "toolActionVersionUnchanged": "仍為 {{version}}（最新版本：{{latest}}）。上游更新程式可能回報成功，但實際上並未套用更新。",
-    "toolActionInstalledNotRunnable": "已安裝，但目前環境無法執行，請檢查",
-    "installedNotRunnable": "已安裝 · 無法執行",
-    "toolCheckEnv": "請檢查執行環境",
-    "toolDiagnose": "診斷安裝衝突",
-    "toolDiagnosing": "診斷中…",
-    "toolConflictTitle": "偵測到多處安裝",
-    "toolConflictHint": "命令列實際使用標示為「預設」的項目；更新可能已寫入其他位置。",
-    "toolConflictDefault": "預設",
-    "toolConflictNotRunnable": "無法執行",
-    "toolDiagnoseNoConflict": "未發現安裝衝突",
-    "toolDiagnoseFailed": "診斷失敗",
-    "toolUpgradeConfirmTitle": "確認更新位置",
-    "toolUpgradeConfirmHint": "偵測到多處安裝。本次更新不會更新所有安裝；請以下方各工具顯示的實際更新位置為準。",
-    "toolUpgradeWillRun": "將執行：",
-    "toolUpgradeConfirmBtn": "確認更新",
-    "toolUpgradeUnanchoredHint": "無法判定命令列實際使用的安裝位置；將執行預設更新指令（可能安裝至 PATH 中第一個 npm）。",
-    "envBadge": {
-      "wsl": "WSL",
-      "windows": "Win",
-      "macos": "macOS",
-      "linux": "Linux"
-    },
-    "wslShell": "Shell",
-    "wslShellFlag": "標誌",
-    "installCommandsCopied": "安裝命令已複製",
-    "installCommandsCopyFailed": "複製失敗，請手動複製。",
     "importFailedError": "匯入設定失敗：{{message}}",
     "exportFailedError": "匯出設定失敗：",
     "restartRequired": "需要重新啟動應用程式",
@@ -1654,45 +1608,6 @@
     "customDescription": "手動設定供應商，需要填寫完整的設定資訊",
     "officialDescription": "官方登入，不需要填寫 API Key",
     "presetDescription": "使用預設設定，只需填寫 API Key"
-  },
-  "env": {
-    "warning": {
-      "title": "檢測到系統環境變數衝突",
-      "description": "發現 {{count}} 個環境變數可能會覆寫您的設定"
-    },
-    "actions": {
-      "expand": "查看詳情",
-      "collapse": "收起",
-      "selectAll": "全選",
-      "clearSelection": "取消選擇",
-      "deleteSelected": "刪除選取 ({{count}})",
-      "deleting": "刪除中..."
-    },
-    "field": {
-      "value": "值",
-      "source": "來源"
-    },
-    "source": {
-      "userRegistry": "使用者環境變數 (登錄檔)",
-      "systemRegistry": "系統環境變數 (登錄檔)",
-      "systemEnv": "系統環境變數"
-    },
-    "delete": {
-      "success": "環境變數已成功刪除",
-      "error": "刪除環境變數失敗"
-    },
-    "backup": {
-      "location": "備份位置：{{path}}"
-    },
-    "confirm": {
-      "title": "確認刪除環境變數",
-      "message": "確定要刪除 {{count}} 個環境變數嗎？",
-      "backupNotice": "刪除前將自動備份，您可以稍後還原。刪除後需要重新啟動應用程式或終端機才能生效。",
-      "confirm": "確認刪除"
-    },
-    "error": {
-      "noSelection": "請選擇要刪除的環境變數"
-    }
   },
   "deeplink": {
     "confirmImport": "確認匯入供應商設定",

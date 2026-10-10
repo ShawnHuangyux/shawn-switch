@@ -550,7 +550,6 @@ pnpm test:unit --coverage
 │   │   ├── settings/           # 設定 (Terminal/Backup/About)
 │   │   ├── deeplink/           # Deep Link インポート
 │   │   ├── env/                # 環境変数管理
-│   │   ├── universal/          # クロスアプリ設定
 │   │   ├── usage/              # 使用量統計
 │   │   └── ui/                 # shadcn/ui コンポーネントライブラリ
 │   ├── hooks/                  # カスタムフック（ビジネスロジック）

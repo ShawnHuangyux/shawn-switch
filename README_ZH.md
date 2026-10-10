@@ -553,7 +553,6 @@ pnpm test:unit --coverage
 │   │   ├── settings/           # 设置（终端/备份/关于）
 │   │   ├── deeplink/           # Deep Link 导入
 │   │   ├── env/                # 环境变量管理
-│   │   ├── universal/          # 跨应用配置
 │   │   ├── usage/              # 用量统计
 │   │   └── ui/                 # shadcn/ui 组件库
 │   ├── hooks/                  # 自定义 hooks（业务逻辑）

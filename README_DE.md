@@ -550,7 +550,6 @@ pnpm test:unit --coverage
 │   │   ├── settings/           # Einstellungen (Terminal/Backup/About)
 │   │   ├── deeplink/           # Deep-Link-Import
 │   │   ├── env/                # Verwaltung von Umgebungsvariablen
-│   │   ├── universal/          # App-übergreifende Konfiguration
 │   │   ├── usage/              # Nutzungsstatistik
 │   │   └── ui/                 # shadcn/ui-Komponentenbibliothek
 │   ├── hooks/                  # Eigene Hooks (Geschäftslogik)

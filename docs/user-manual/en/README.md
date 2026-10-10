@@ -59,7 +59,7 @@ CC Switch User Manual
 
 | File | Description |
 |------|-------------|
-| [2.1-add.md](./2-providers/2.1-add.md) | Using presets, custom configuration, universal providers |
+| [2.1-add.md](./2-providers/2.1-add.md) | Using presets and custom configuration |
 | [2.2-switch.md](./2-providers/2.2-switch.md) | Main UI switching, tray switching, activation methods |
 | [2.3-edit.md](./2-providers/2.3-edit.md) | Edit configuration, modify API Key, backfill mechanism |
 | [2.4-sort-duplicate.md](./2-providers/2.4-sort-duplicate.md) | Drag-to-reorder, duplicate provider, delete |

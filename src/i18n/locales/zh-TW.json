@@ -2019,5 +2019,25 @@
     "expiredHint": "請執行 {{tool}} 命令重新整理登入",
     "queryFailed": "查詢失敗",
     "refresh": "重新整理"
+  },
+  "env": {
+    "warning": {
+      "title": "檢測到系統環境變數衝突",
+      "description": "發現 {{count}} 個環境變數可能會覆寫您的設定",
+      "manualResolution": "請手動從上述位置刪除這些變數，然後重新啟動終端機或應用程式。"
+    },
+    "actions": {
+      "expand": "查看詳情",
+      "collapse": "收起"
+    },
+    "field": {
+      "value": "值",
+      "source": "來源"
+    },
+    "source": {
+      "userRegistry": "使用者環境變數 (登錄檔)",
+      "systemRegistry": "系統環境變數 (登錄檔)",
+      "systemEnv": "系統環境變數"
+    }
   }
 }

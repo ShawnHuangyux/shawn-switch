@@ -2,6 +2,7 @@ pub mod balance;
 pub mod codex_oauth_models;
 pub mod coding_plan;
 pub mod config;
+pub mod env_checker;
 pub mod mcp;
 pub mod model_fetch;
 pub mod model_pricing;

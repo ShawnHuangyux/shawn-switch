@@ -2019,5 +2019,25 @@
     "expiredHint": "{{tool}}コマンドを実行してログインを更新してください",
     "queryFailed": "クエリに失敗しました",
     "refresh": "更新"
+  },
+  "env": {
+    "warning": {
+      "title": "競合する環境変数を検出しました",
+      "description": "設定を上書きする可能性のある環境変数を {{count}} 件見つけました",
+      "manualResolution": "上記の場所から変数を手動で削除し、ターミナルまたはアプリを再起動してください。"
+    },
+    "actions": {
+      "expand": "詳細を表示",
+      "collapse": "折りたたむ"
+    },
+    "field": {
+      "value": "値",
+      "source": "ソース"
+    },
+    "source": {
+      "userRegistry": "ユーザー環境変数（レジストリ）",
+      "systemRegistry": "システム環境変数（レジストリ）",
+      "systemEnv": "システム環境変数"
+    }
   }
 }

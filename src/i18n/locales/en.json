@@ -2019,5 +2019,25 @@
     "expiredHint": "Run the {{tool}} command to refresh your login",
     "queryFailed": "Query failed",
     "refresh": "Refresh"
+  },
+  "env": {
+    "warning": {
+      "title": "Environment Variable Conflicts Detected",
+      "description": "Found {{count}} environment variables that may override your configuration",
+      "manualResolution": "Remove these variables manually from the locations above, then restart your terminal or app."
+    },
+    "actions": {
+      "expand": "View Details",
+      "collapse": "Collapse"
+    },
+    "field": {
+      "value": "Value",
+      "source": "Source"
+    },
+    "source": {
+      "userRegistry": "User Environment Variable (Registry)",
+      "systemRegistry": "System Environment Variable (Registry)",
+      "systemEnv": "System Environment Variable"
+    }
   }
 }

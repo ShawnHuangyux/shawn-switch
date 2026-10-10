@@ -41,6 +41,8 @@ impl CostCalculator {
     /// - cache_read_cost: cache_read_tokens × 缓存读取价格
     /// - Claude/Anthropic 的 input_tokens 已经不包含 cache_read_tokens
     /// - total_cost: 各项成本之和 × 倍率（倍率只作用于最终总价）
+    // 保留：trim-plan §4.8 移除会话日志用量导入后暂无生产调用方，仅本文件单测使用。
+    #[allow(dead_code)]
     pub fn calculate(
         usage: &TokenUsage,
         pricing: &ModelPricing,

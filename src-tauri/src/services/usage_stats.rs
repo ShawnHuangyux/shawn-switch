@@ -345,6 +345,8 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
 ///
 /// `cache_creation_tokens`：Codex/Gemini session 日志不暴露该字段，调用方传 0
 /// 表示"未知"，匹配器会放行 proxy 侧任意 cache_creation_tokens 值。
+// 保留：trim-plan §4.8 要求保留按 data_source 过滤/去重的 SQL；会话日志导入移除后暂无生产调用方。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DedupKey<'a> {
     pub app_type: &'a str,
@@ -360,6 +362,7 @@ pub(crate) struct DedupKey<'a> {
 ///
 /// 命中以下任一条件即跳过插入：① `request_id` 已存在；② 时间窗口内存在
 /// 与 `key` 匹配的 proxy 日志（指纹去重）。
+#[allow(dead_code)]
 pub(crate) fn should_skip_session_insert(
     conn: &Connection,
     request_id: &str,
@@ -371,6 +374,7 @@ pub(crate) fn should_skip_session_insert(
     has_matching_proxy_usage_log(conn, key)
 }
 
+#[allow(dead_code)]
 fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, AppError> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id = ?1)")
         .and_then(|mut stmt| stmt.query_row(params![request_id], |row| row.get::<_, bool>(0)))
@@ -379,6 +383,7 @@ fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, 
 
 // 会话重导每个 token 事件都要跑一次这条查询；SQL 文本静态化让
 // prepare_cached 稳定命中，也省掉每行的 format! 分配。
+#[allow(dead_code)]
 static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
     let l_data_source = data_source_expr("l");
     let app_type_match = dedup_app_type_match_sql("l.app_type", "?1");
@@ -404,6 +409,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+#[allow(dead_code)]
 pub(crate) fn has_matching_proxy_usage_log(
     conn: &Connection,
     key: &DedupKey,
@@ -443,6 +449,7 @@ pub(crate) fn has_matching_proxy_usage_log(
 /// 已知局限（有意取舍，方向保守只漏不双）：窗口不含 session 维度，任一
 /// grokbuild 代理行会给 ±窗口内的全部会话事件投下阴影——接管/官方两态在
 /// 十分钟内交替或并行使用时，官方侧轮次会被跳过（漏记而非双算）。
+#[allow(dead_code)]
 pub(crate) fn has_recent_grokbuild_proxy_activity(
     conn: &Connection,
     created_at: i64,
@@ -465,6 +472,7 @@ pub(crate) fn has_recent_grokbuild_proxy_activity(
     .map_err(|e| AppError::Database(format!("查询 Grok 接管活动失败: {e}")))
 }
 
+#[allow(dead_code)]
 static SUSPECTED_CODEX_DUPLICATE_SQL: LazyLock<String> = LazyLock::new(|| {
     let data_source = data_source_expr("l");
     format!(
@@ -483,6 +491,7 @@ static SUSPECTED_CODEX_DUPLICATE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+#[allow(dead_code)]
 pub(crate) fn has_suspected_codex_session_duplicate(
     conn: &Connection,
     request_id: &str,
@@ -2033,6 +2042,7 @@ impl Database {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
     find_model_pricing_row(conn, model_id)
         .ok()
@@ -2366,6 +2376,46 @@ fn should_try_pricing_prefix_match(model_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 数据来源分布。原由 services/session_usage.rs 提供；该模块在 trim-plan
+    // §4.8 移除，这里保留其 SQL 作为测试辅助，断言不变。
+    #[allow(dead_code)]
+    struct DataSourceSummary {
+        data_source: String,
+        request_count: u32,
+        total_cost_usd: String,
+    }
+
+    fn data_source_breakdown(db: &Database) -> Result<Vec<DataSourceSummary>, AppError> {
+        let conn = lock_conn!(db.conn);
+
+        let effective_filter = effective_usage_log_filter("l");
+        let sql = format!(
+            "SELECT COALESCE(l.data_source, 'proxy') as ds, COUNT(*) as cnt,
+                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as cost
+             FROM proxy_request_logs l
+             WHERE {effective_filter}
+             GROUP BY ds
+             ORDER BY cnt DESC"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(DataSourceSummary {
+                data_source: row.get(0)?,
+                request_count: row.get::<_, i64>(1)? as u32,
+                total_cost_usd: format!("{:.6}", row.get::<_, f64>(2)?),
+            })
+        })?;
+
+        let mut summaries = Vec::new();
+        for row in rows {
+            summaries.push(row.map_err(|e| AppError::Database(e.to_string()))?);
+        }
+
+        Ok(summaries)
+    }
 
     fn local_ts(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
         match Local.with_ymd_and_hms(year, month, day, hour, minute, second) {
@@ -3590,7 +3640,7 @@ mod tests {
         assert!(!request_ids.contains(&"claude-session-dup"));
         assert!(!request_ids.contains(&"gemini-session-dup"));
 
-        let breakdown = crate::services::session_usage::get_data_source_breakdown(&db)?;
+        let breakdown = data_source_breakdown(&db)?;
         let proxy_count = breakdown
             .iter()
             .find(|item| item.data_source == "proxy")

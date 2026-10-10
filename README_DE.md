@@ -244,6 +244,7 @@ Modernes KI-gestütztes Programmieren stützt sich auf Werkzeuge wie Claude Code
 ### Nutzungs- & Kostenverfolgung
 
 - **Nutzungs-Dashboard** — Verfolgen Sie Ausgaben, Anfragen und Token mit Trenddiagrammen, detaillierten Anfrageprotokollen und eigener Preisgestaltung pro Modell
+- **Nur Proxy-Traffic** — Das Dashboard zählt nur die vom lokalen Proxy erfasste Nutzung. Der Import aus CLI-Sitzungsprotokollen wurde entfernt, daher werden folgende Zugriffe nicht mehr gezählt: Anfragen bei ausgeschaltetem Proxy, Traffic des offiziellen Codex-Abonnements und Traffic des offiziellen Grok-Build-OAuth. Bereits vorhandene historische Einträge bleiben sichtbar, und Datenbanken, die von einer Version vor Schema v16 aktualisiert wurden, bauen ihre alte Codex-Sitzungsnutzung nicht mehr neu auf.
 
 ### Session Manager & Workspace
 

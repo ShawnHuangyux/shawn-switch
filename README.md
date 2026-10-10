@@ -243,6 +243,7 @@ Modern AI-powered coding relies on tools like Claude Code, Claude Desktop, Codex
 ### Usage & Cost Tracking
 
 - **Usage dashboard** — Track spending, requests, and tokens with trend charts, detailed request logs, and custom per-model pricing
+- **Proxied traffic only** — The dashboard counts usage recorded by the local proxy. CLI session-log import has been removed, so traffic that never passes through the proxy is no longer counted: requests made while the proxy is off, Codex official-subscription traffic, and Grok Build official-OAuth traffic. Existing historical rows remain visible, and databases upgraded from before schema v16 no longer rebuild their old Codex session usage.
 
 ### Session Manager & Workspace
 

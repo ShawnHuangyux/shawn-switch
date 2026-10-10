@@ -21,6 +21,18 @@ export function EnvWarningBanner({
       conflicts.map((c) => [`${c.varName}:${c.sourcePath}`, c]),
     ).values(),
   ];
+  const getSourceDescription = (conflict: EnvConflict): string => {
+    if (conflict.sourceType === "system") {
+      if (conflict.sourcePath.includes("HKEY_CURRENT_USER")) {
+        return t("env.source.userRegistry");
+      }
+      if (conflict.sourcePath.includes("HKEY_LOCAL_MACHINE")) {
+        return t("env.source.systemRegistry");
+      }
+      return t("env.source.systemEnv");
+    }
+    return conflict.sourcePath;
+  };
   return (
     <div
       role="alert"
@@ -73,7 +85,7 @@ export function EnvWarningBanner({
                     {t("env.field.value")}: {c.varValue}
                   </p>
                   <p className="text-xs break-all">
-                    {t("env.field.source")}: {c.sourcePath}
+                    {t("env.field.source")}: {getSourceDescription(c)}
                   </p>
                 </div>
               ))}

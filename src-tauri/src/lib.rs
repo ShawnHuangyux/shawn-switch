@@ -1194,9 +1194,9 @@ pub fn run() {
             commands::is_claude_plugin_applied,
             commands::apply_claude_onboarding_skip,
             commands::clear_claude_onboarding_skip,
-            // usage query
             // Read-only environment conflict detection
             commands::check_env_conflicts,
+            // usage query
             commands::queryProviderUsage,
             commands::testUsageScript,
             // subscription quota

@@ -1,9 +1,21 @@
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 use crate::error::AppError;
 use crate::services::{model_pricing, PromptService, ProviderService};
 use crate::settings;
 use crate::store::AppState;
+
+/// 串行化「本地导入 / 备份恢复」这类会整体替换数据库的操作。
+///
+/// 该锁原先定义在 `services::sync_protocol`（云同步已移除，trim-plan 4.2）。
+/// 本地导入 / 备份恢复仍然依赖它来避免并发替换数据库，因此随
+/// `sync_support` 一起保留：它是本地导入导出的共享串行化原语，与 WebDAV/S3
+/// 无关，不能随云同步一起删除。
+pub(crate) fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 pub(crate) fn run_post_import_sync(app_state: &AppState) -> Result<(), AppError> {
     let mut failures = Vec::new();

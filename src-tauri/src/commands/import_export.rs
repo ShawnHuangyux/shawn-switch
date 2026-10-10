@@ -6,13 +6,12 @@ use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::commands::sync_support::{
-    post_sync_warning_from_result, run_post_import_sync, success_payload_with_warning,
+    post_sync_warning_from_result, run_post_import_sync, success_payload_with_warning, sync_mutex,
 };
 use crate::database::backup::BackupEntry;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::services::provider::ProviderService;
-use crate::services::sync_protocol::sync_mutex;
 use crate::store::AppState;
 
 async fn run_with_database_restore_lock<T, Start, Fut>(start_operation: Start) -> T
@@ -204,7 +203,7 @@ pub fn delete_db_backup(filename: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::run_with_database_restore_lock;
-    use crate::services::sync_protocol::sync_mutex;
+    use crate::commands::sync_support::sync_mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;

@@ -24,9 +24,7 @@ mod sync_support;
 mod xai_oauth;
 
 mod lightweight;
-mod s3_sync;
 mod usage;
-mod webdav_sync;
 
 pub use auth::*;
 pub use balance::*;
@@ -51,6 +49,4 @@ pub use subscription::*;
 pub use xai_oauth::*;
 
 pub use lightweight::*;
-pub use s3_sync::*;
 pub use usage::*;
-pub use webdav_sync::*;

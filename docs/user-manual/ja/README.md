@@ -53,7 +53,7 @@ CC Switch ユーザーマニュアル
 | [1.2-installation.md](./1-getting-started/1.2-installation.md) | Windows/macOS/Linux インストールガイド |
 | [1.3-interface.md](./1-getting-started/1.3-interface.md) | インターフェースレイアウト、ナビゲーションバー、プロバイダーカードの説明 |
 | [1.4-quickstart.md](./1-getting-started/1.4-quickstart.md) | 5 分でできるクイックスタートチュートリアル |
-| [1.5-settings.md](./1-getting-started/1.5-settings.md) | 言語、テーマ、ディレクトリ、クラウド同期の設定 |
+| [1.5-settings.md](./1-getting-started/1.5-settings.md) | 言語、テーマ、ディレクトリの設定 |
 
 ### 2. プロバイダー管理
 

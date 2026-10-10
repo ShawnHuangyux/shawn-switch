@@ -75,7 +75,15 @@ fn parse_provider_deeplink(
         .ok_or_else(|| AppError::InvalidInput("Missing 'app' parameter".to_string()))?
         .clone();
 
-    // Validate app type
+    // Validate app type. Retired apps keep their ids for compatibility, so they must
+    // surface the plan-required "app retired" message instead of a generic invalid type.
+    if matches!(app.as_str(), "opencode" | "openclaw" | "hermes" | "pi") {
+        return Err(AppError::localized(
+            "app_retired",
+            format!("该应用已退役，不再受 CC Switch 管理: {app}"),
+            format!("This app is retired and no longer managed: {app}"),
+        ));
+    }
     if !matches!(
         app.as_str(),
         "claude" | "claude-desktop" | "codex" | "gemini" | "grokbuild"

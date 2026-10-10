@@ -28,3 +28,44 @@ fn parse_unknown_app_returns_localized_error_message() {
     assert!(msg.contains("可选值") || msg.contains("Allowed"));
     assert!(msg.contains("unknown"));
 }
+
+/// 退役应用字符串必须仍可解析（trim-plan 3.2）：老 DB、老 settings.json、
+/// 老 deeplink 里都有；退役只影响管理入口，不能影响枚举解析。
+#[test]
+fn parse_retired_app_ids_still_succeed() {
+    assert!(matches!(
+        AppType::from_str("opencode"),
+        Ok(AppType::OpenCode)
+    ));
+    assert!(matches!(
+        AppType::from_str("openclaw"),
+        Ok(AppType::OpenClaw)
+    ));
+    assert!(matches!(AppType::from_str("hermes"), Ok(AppType::Hermes)));
+    assert!(matches!(AppType::from_str("pi"), Ok(AppType::Pi)));
+
+    // serde 兼容性（老 config/settings 反序列化）同步验证
+    for (raw, expected) in [
+        ("\"opencode\"", AppType::OpenCode),
+        ("\"openclaw\"", AppType::OpenClaw),
+        ("\"hermes\"", AppType::Hermes),
+        ("\"pi\"", AppType::Pi),
+    ] {
+        assert_eq!(serde_json::from_str::<AppType>(raw).unwrap(), expected);
+    }
+}
+
+/// 退役应用标记/活跃集合的边界，防止 active()/is_retired() 与 FromStr 分叉。
+#[test]
+fn retired_flags_match_plan() {
+    for app in ["opencode", "openclaw", "hermes", "pi"] {
+        let ty = AppType::from_str(app).unwrap();
+        assert!(ty.is_retired(), "{app} should be retired");
+        assert!(ty.is_additive_mode(), "{app} should remain additive mode");
+    }
+    let active: Vec<String> = AppType::active().map(|a| a.as_str().to_string()).collect();
+    assert_eq!(
+        active,
+        ["claude", "claude-desktop", "codex", "gemini", "grokbuild"]
+    );
+}

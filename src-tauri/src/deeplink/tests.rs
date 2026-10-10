@@ -822,3 +822,44 @@ fn test_infer_homepage_from_endpoint_without_homepage() {
         Some("https://cubence.com".to_string())
     );
 }
+
+// =============================================================================
+// Retired app rejection (trim-plan 3.1/3.2)
+// =============================================================================
+
+/// 退役应用的 deeplink 必须返回明确的 app_retired 错误，而不是通用的 “Invalid
+/// provider app type”；也不允许写库。
+#[test]
+fn retired_app_deeplink_returns_app_retired_error() {
+    use crate::AppError;
+
+    for app in ["opencode", "openclaw", "hermes", "pi"] {
+        let url = format!(
+            "ccswitch://v1/import?resource=provider&app={app}&name=Test&endpoint=https%3A%2F%2Fexample.com"
+        );
+        let err = parse_deeplink_url(&url).unwrap_err();
+        assert!(
+            matches!(err, AppError::Localized { .. }),
+            "retired app {app} should return localized app_retired error, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("已退役") || msg.contains("retired"),
+            "retired app {app} should mention retirement, got: {msg}"
+        );
+    }
+}
+
+/// 在用应用 deeplink 不受影响。
+#[test]
+fn active_app_deeplink_still_parses() {
+    for app in ["claude", "claude-desktop", "codex", "gemini", "grokbuild"] {
+        let url = format!(
+            "ccswitch://v1/import?resource=provider&app={app}&name=Test&endpoint=https%3A%2F%2Fexample.com"
+        );
+        let request =
+            parse_deeplink_url(&url).unwrap_or_else(|e| panic!("active app {app} failed: {e}"));
+        assert_eq!(request.resource, "provider");
+        assert_eq!(request.app.as_deref(), Some(app));
+    }
+}

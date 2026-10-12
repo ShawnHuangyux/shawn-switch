@@ -17,8 +17,6 @@
     "about": "About",
     "version": "Version",
     "loading": "Loading...",
-    "success": "Success",
-    "error": "Error",
     "unknown": "Unknown",
     "enterValidValue": "Please enter a valid value",
     "clear": "Clear",
@@ -26,7 +24,6 @@
     "formatSuccess": "Formatted successfully",
     "formatError": "Format failed: {{error}}",
     "copy": "Copy",
-    "view": "View",
     "back": "Back",
     "import": "Import",
     "search": "Search",
@@ -140,8 +137,7 @@
     "editCommonConfigTitle": "Edit common config snippet",
     "editCommonConfigHint": "Common config snippet will be merged into all providers that enable it",
     "addProvider": "Add Provider",
-    "sortUpdated": "Sort order updated",
-    "duplicateLiveIdsLoadFailed": "Failed to read provider identifiers from config, please fix the config and try again"
+    "sortUpdated": "Sort order updated"
   },
   "claudeCode": {
     "needsRouting": "Needs Routing",
@@ -578,11 +574,6 @@
     "customApiKeyHint": "💡 Custom configuration requires manually filling all necessary fields",
     "officialHint": "💡 Official provider uses browser login, no API Key needed",
     "getApiKey": "Get API Key",
-    "presets": {
-      "openrouter": "OpenRouter",
-      "deepseek": "DeepSeek",
-      "together": "Together AI"
-    },
     "parameterConfig": "Parameter Config - {{name}} *",
     "mainModel": "Main Model (optional)",
     "mainModelPlaceholder": "e.g., GLM-4.6",
@@ -965,7 +956,6 @@
   },
   "presetSelector": {
     "title": "Select Configuration Type",
-    "custom": "Custom",
     "customDescription": "Manually configure provider, requires complete configuration",
     "officialDescription": "Official login, no API Key required",
     "presetDescription": "Use preset configuration, only API Key required"

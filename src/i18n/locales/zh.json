@@ -17,8 +17,6 @@
     "about": "关于",
     "version": "版本",
     "loading": "加载中...",
-    "success": "成功",
-    "error": "错误",
     "unknown": "未知",
     "enterValidValue": "请输入有效的内容",
     "clear": "清除",
@@ -26,7 +24,6 @@
     "formatSuccess": "格式化成功",
     "formatError": "格式化失败：{{error}}",
     "copy": "复制",
-    "view": "查看",
     "back": "返回",
     "import": "导入",
     "search": "查询",
@@ -140,8 +137,7 @@
     "editCommonConfigTitle": "编辑通用配置片段",
     "editCommonConfigHint": "通用配置片段将合并到所有启用它的供应商配置中",
     "addProvider": "添加供应商",
-    "sortUpdated": "排序已更新",
-    "duplicateLiveIdsLoadFailed": "读取配置中的供应商标识失败，请先修复配置后再试"
+    "sortUpdated": "排序已更新"
   },
   "claudeCode": {
     "needsRouting": "需要路由",
@@ -578,11 +574,6 @@
     "customApiKeyHint": "💡 自定义配置需手动填写所有必要字段",
     "officialHint": "💡 官方供应商使用浏览器登录，无需配置 API Key",
     "getApiKey": "获取 API Key",
-    "presets": {
-      "openrouter": "OpenRouter",
-      "deepseek": "DeepSeek",
-      "together": "Together AI"
-    },
     "parameterConfig": "参数配置 - {{name}} *",
     "mainModel": "主模型 (可选)",
     "mainModelPlaceholder": "例如: GLM-4.6",
@@ -965,7 +956,6 @@
   },
   "presetSelector": {
     "title": "选择配置类型",
-    "custom": "自定义",
     "customDescription": "手动配置供应商，需要填写完整的配置信息",
     "officialDescription": "官方登录，不需要填写 API Key",
     "presetDescription": "使用预设配置，只需填写 API Key"

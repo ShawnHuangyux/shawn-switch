@@ -89,45 +89,10 @@ const expectedChatPresets = new Map<
     },
   ],
   [
-    "ModelScope",
-    {
-      baseUrl: "https://api-inference.modelscope.cn/v1",
-      contextWindows: { "ZhipuAI/GLM-5.2": 200000 },
-    },
-  ],
-  [
     "BaiLing",
     {
       baseUrl: "https://api.tbox.cn/api/llm/v1",
       contextWindows: { "Ling-2.6-1T": 262144 },
-    },
-  ],
-  [
-    "SiliconFlow",
-    {
-      baseUrl: "https://api.siliconflow.cn/v1",
-      contextWindows: { "Pro/MiniMaxAI/MiniMax-M2.5": 196608 },
-    },
-  ],
-  [
-    "SiliconFlow en",
-    {
-      baseUrl: "https://api.siliconflow.com/v1",
-      contextWindows: { "MiniMaxAI/MiniMax-M3": 1048576 },
-    },
-  ],
-  [
-    "Novita AI",
-    {
-      baseUrl: "https://api.novita.ai/openai/v1",
-      contextWindows: { "zai-org/glm-5.1": 202800 },
-    },
-  ],
-  [
-    "Nvidia",
-    {
-      baseUrl: "https://integrate.api.nvidia.com/v1",
-      contextWindows: { "moonshotai/kimi-k2.5": 262144 },
     },
   ],
 ]);
@@ -241,30 +206,5 @@ describe("Codex Chat provider presets", () => {
       // 原生（直连）不走 Chat 转换，因此不需要 codexChatReasoning。
       expect(preset?.codexChatReasoning).toBeUndefined();
     }
-  });
-
-  it("ships per-model reasoningLevels for OpenCode Go mirroring models.dev", () => {
-    // Zen 网关的合法 effort 档位是逐模型的（models.dev reasoning_options，
-    // 2026-08）：统一并集映射会把 Codex 默认的 medium 发给只声明 high|max 的
-    // glm-5.2（默认路径），此测试锁住逐模型表，防回退。
-    const preset = codexProviderPresets.find((item) => item.name === "OpenCode Go");
-
-    expect(preset, "OpenCode Go preset").toBeDefined();
-    expect(preset?.codexChatReasoning?.effortValueMode).toBe("zen");
-    expect(
-      Object.fromEntries(
-        (preset?.modelCatalog ?? []).map((model) => [
-          model.model,
-          model.reasoningLevels ?? null,
-        ]),
-      ),
-    ).toEqual({
-      "glm-5.2": ["high", "max"],
-      "glm-5.1": null, // toggle 型，无 effort 声明
-      "kimi-k2.7-code": null,
-      "deepseek-v4-pro": ["high", "max"],
-      "deepseek-v4-flash": ["low", "high", "max"],
-      "mimo-v2.5-pro": null,
-    });
   });
 });

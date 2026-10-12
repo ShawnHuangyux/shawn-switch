@@ -4005,6 +4005,149 @@ mod tests {
         assert!(!home.dir.path().join(".grok").exists());
     }
 
+    // Exercise both public shutdown paths with historical backups in an isolated HOME.
+    async fn assert_shutdown_preserves_recovery_sources(keep_state: bool, fail_codex: bool) {
+        let home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+        let historical_files = [
+            (".gemini/.env", "GEMINI_API_KEY=historical-secret\n"),
+            (".gemini/settings.json", "{\"unchanged\":true}\n"),
+            (".grok/config.toml", "api_key = \"historical-secret\"\n"),
+        ];
+        for (path, contents) in historical_files {
+            let path = home.dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        // Model an existing takeover, rather than a logged-out Codex account whose
+        // absent auth.json is intentionally preserved by the restore contract.
+        service
+            .write_codex_live(&json!({
+                "auth": {"OPENAI_API_KEY": PROXY_TOKEN_PLACEHOLDER},
+                "config": ""
+            }))
+            .unwrap();
+        let codex_backup = if fail_codex {
+            "unparsed Codex backup needed for retry"
+        } else {
+            r#"{"auth":{"OPENAI_API_KEY":"restored-codex"},"config":""}"#
+        };
+        for (app, backup) in [
+            (
+                "claude",
+                r#"{"env":{"ANTHROPIC_API_KEY":"restored-claude"}}"#,
+            ),
+            ("codex", codex_backup),
+            ("gemini", "unparsed historical Gemini backup"),
+            ("grokbuild", "unparsed historical Grok backup"),
+        ] {
+            db.save_live_backup(app, backup).await.unwrap();
+            let config = db.get_proxy_config_for_app(app).await.unwrap();
+            db.update_proxy_config_for_app(crate::proxy::AppProxyConfig {
+                enabled: true,
+                ..config
+            })
+            .await
+            .unwrap();
+        }
+
+        let result = if keep_state {
+            service.stop_with_restore_keep_state().await
+        } else {
+            service.stop_with_restore().await
+        };
+        if fail_codex {
+            assert!(result.unwrap_err().starts_with("解析 codex 备份失败:"));
+            assert_eq!(
+                db.get_live_backup("codex")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .original_config,
+                codex_backup,
+                "failed restoration must retain the only recovery source"
+            );
+        } else {
+            result.expect("shutdown should restore both managed apps");
+            assert!(db.get_live_backup("codex").await.unwrap().is_none());
+            assert_eq!(
+                service.read_codex_live().unwrap()["auth"]["OPENAI_API_KEY"],
+                "restored-codex"
+            );
+        }
+        assert!(db.get_live_backup("claude").await.unwrap().is_none());
+        assert_eq!(
+            service.read_claude_live().unwrap()["env"]["ANTHROPIC_API_KEY"],
+            "restored-claude"
+        );
+        for app in ["claude", "codex"] {
+            assert_eq!(
+                db.get_proxy_config_for_app(app).await.unwrap().enabled,
+                keep_state || fail_codex,
+                "normal shutdown preserves state; failed recovery must allow retry"
+            );
+        }
+        for (app, backup) in [
+            ("gemini", "unparsed historical Gemini backup"),
+            ("grokbuild", "unparsed historical Grok backup"),
+        ] {
+            assert_eq!(
+                db.get_live_backup(app)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .original_config,
+                backup
+            );
+            assert!(db.get_proxy_config_for_app(app).await.unwrap().enabled);
+        }
+        for (path, contents) in historical_files {
+            assert_eq!(
+                std::fs::read_to_string(home.dir.path().join(path)).unwrap(),
+                contents
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(home.dir.path().join(".gemini"))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_dir(home.dir.path().join(".grok"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!service.is_running().await);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_with_restore_preserves_retired_files_and_cleans_successful_backups() {
+        assert_shutdown_preserves_recovery_sources(false, false).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_with_restore_preserves_failed_and_retired_backups() {
+        assert_shutdown_preserves_recovery_sources(false, true).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_with_restore_keep_state_preserves_retired_files_and_enabled_state() {
+        assert_shutdown_preserves_recovery_sources(true, false).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_with_restore_keep_state_preserves_failed_and_retired_backups() {
+        assert_shutdown_preserves_recovery_sources(true, true).await;
+    }
+
     async fn running_codex_base_url(service: &ProxyService) -> String {
         let status = service.get_status().await.expect("get proxy status");
         format!("http://127.0.0.1:{}/v1", status.port)

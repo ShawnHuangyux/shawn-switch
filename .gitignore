@@ -30,3 +30,7 @@ copilot-api
 CODEBUDDY.md
 mainWindow.js
 docs/trim-baseline/
+
+# Local dependency caches and test reports
+.pnpm-store/
+coverage/

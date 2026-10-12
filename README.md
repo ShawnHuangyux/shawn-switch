@@ -1,6 +1,6 @@
 # CC Switch（个人自用极简版）
 
-个人自用的 CC Switch 精简构建：**只保留模型路由与模型降级**，其余功能一律移除。不对外分发，保留 CC Switch 名称、应用标识（`com.ccswitch.desktop`）和数据目录 `~/.cc-switch`。
+个人自用的 CC Switch 精简构建：以**模型路由与模型降级**为核心，保留下列认证、配置与验证能力。不对外分发，保留 CC Switch 名称、应用标识（`com.ccswitch.desktop`）和数据目录 `~/.cc-switch`。
 
 基于 farion1231/cc-switch（MIT，见 [LICENSE](LICENSE)）。
 
@@ -16,16 +16,27 @@
 
 ## 已移除
 
-Skills / MCP / Prompts 管理、会话管理器、Profiles、CLI 工具安装器、WebDAV/S3 云同步、Universal Provider、会话日志用量导入；OpenCode / OpenClaw / Hermes / Pi / Gemini CLI / Grok Build 的管理入口；全部余额/额度/订阅查询与托盘用量后缀；用量面板（请求日志、统计、趋势、定价、models.dev 同步——代理仍照常写入 `proxy_request_logs`）；第三方中转预设与推广；自动更新与上游链接；日文、繁体中文界面。完整清单见 [CHANGELOG.md](CHANGELOG.md) 与 `docs/trim-*.md`。
+Skills / MCP / Prompts 管理、会话管理器、Profiles、CLI 工具安装器、WebDAV/S3 云同步、Universal Provider、会话日志用量导入；OpenCode / OpenClaw / Hermes / Pi / Gemini CLI / Grok Build 的管理入口；全部余额/额度/订阅查询与托盘用量后缀；用量面板（请求日志、统计、趋势、定价、models.dev 同步——代理仍照常写入 `proxy_request_logs`）；第三方中转预设与推广；自动更新与上游链接；日文、繁体中文界面。Gemini/Grok 客户端后端已正式退役，旧枚举、数据库行和路由协议兼容保留；前端受管类型仅含三个应用，简体中文和英文各 859 个键。现有费用参数和后端费用日志继续保留。完整清单见 [CHANGELOG.md](CHANGELOG.md)。当前交付入口为 [V6 执行记录](docs/trim-plan-v6-results.md)，V4/V5 文档中的数字为历史快照。
 
 ## 构建
 
+Node.js 基线见 `.node-version`（22.12.0），pnpm 使用 `package.json` 声明的 10.12.3，Rust 使用 `rust-toolchain.toml`。不要关闭包完整性、签名或 TLS 验证。
+
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
 ```
 
 产物在 `src-tauri/target/release/bundle/`（macOS 为 `macos/CC Switch.app` 与 `dmg/`）。已关闭 updater 产物，本地打包不需要任何签名私钥。
+
+只读精简合同检查（invoke 注册、en/zh 文案及占位符）：
+
+```bash
+node --test scripts/check-trim-contract.test.mjs
+node scripts/check-trim-contract.mjs
+```
+
+脚本会列出动态翻译，变更对应值的 producer 时应人工核验；同一检查已接入 CI。
 
 开发调试：
 

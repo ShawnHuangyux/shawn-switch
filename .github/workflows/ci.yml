@@ -35,6 +35,9 @@ jobs:
             frontend:
               - "src/**"
               - "tests/**"
+              - "scripts/check-trim-contract*.mjs"
+              - "src-tauri/src/lib.rs"
+              - ".node-version"
               - "index.html"
               - "package.json"
               - "pnpm-lock.yaml"
@@ -65,7 +68,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version-file: ".node-version"
 
       - name: Setup pnpm
         env:
@@ -98,6 +101,12 @@ jobs:
 
       - name: Unit tests
         run: pnpm test:unit
+
+      - name: Trim contract tests
+        run: node --test scripts/check-trim-contract.test.mjs
+
+      - name: Trim invoke and translation contract
+        run: node scripts/check-trim-contract.mjs
 
   backend:
     name: Backend Checks

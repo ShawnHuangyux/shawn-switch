@@ -1,8 +1,4 @@
 {
-  "app": {
-    "title": "CC Switch",
-    "description": "All-in-One Assistant for Claude Code, Codex & Gemini CLI"
-  },
   "common": {
     "add": "Add",
     "edit": "Edit",
@@ -18,15 +14,11 @@
     "version": "Version",
     "loading": "Loading...",
     "unknown": "Unknown",
-    "enterValidValue": "Please enter a valid value",
     "clear": "Clear",
     "format": "Format",
     "formatSuccess": "Formatted successfully",
     "formatError": "Format failed: {{error}}",
     "copy": "Copy",
-    "back": "Back",
-    "import": "Import",
-    "search": "Search",
     "reset": "Reset",
     "enabled": "Enabled"
   },
@@ -55,12 +47,9 @@
     "emptyHint": "Click \"Extract from Editor\" below to extract reusable parts from your current configuration"
   },
   "claudeConfig": {
-    "configLabel": "Claude Code settings.json (JSON) *",
     "writeCommonConfig": "Apply Common Config",
     "editCommonConfig": "Edit Common Config",
     "editCommonConfigTitle": "Edit Common Config Snippet",
-    "commonConfigHint": "This snippet will be merged into settings.json when 'Apply Common Config' is checked",
-    "fullSettingsHint": "Full Claude Code settings.json content",
     "extractFromCurrent": "Extract from Editor",
     "extractNoCommonConfig": "No common config available to extract from editor",
     "extractFailed": "Extract failed: {{error}}",
@@ -72,14 +61,6 @@
     "disableAutoUpgrade": "Disable Auto-Upgrade"
   },
   "header": {
-    "viewOnGithub": "View on GitHub",
-    "toggleDarkMode": "Switch to Dark Mode",
-    "toggleLightMode": "Switch to Light Mode",
-    "addProvider": "Add Provider",
-    "switchToChinese": "Switch to Chinese",
-    "switchToEnglish": "Switch to English",
-    "enterEditMode": "Enter Edit Mode",
-    "exitEditMode": "Exit Edit Mode",
     "windowMinimize": "Minimize window",
     "windowMaximize": "Maximize window",
     "windowRestore": "Restore window",
@@ -93,29 +74,15 @@
     "importCurrent": "Import Current Config",
     "importFromClaude": "Import existing providers from Claude Code",
     "importCurrentDescription": "Import current live config as default provider",
-    "currentlyUsing": "Currently Using",
     "enable": "Enable",
     "inUse": "In Use",
     "needsRouting": "Needs Routing",
     "noRoutingSupport": "No Routing Support",
     "blockedByProxyHint": "Can't switch to an official provider while proxy takeover is active",
     "editProvider": "Edit Provider",
-    "editProviderHint": "Configuration will be applied to the current provider immediately after update.",
-    "deleteProvider": "Delete Provider",
     "addNewProvider": "Add New Provider",
     "addFooterHint": "💡 After choosing a preset, fill in the fields below (e.g. API Key)",
-    "addClaudeProvider": "Add Claude Code Provider",
-    "addCodexProvider": "Add Codex Provider",
-    "addOpenCodeProvider": "Add OpenCode Provider",
-    "inConfig": "Added",
-    "addProviderHint": "Fill in the information to quickly switch providers in the list.",
-    "editClaudeProvider": "Edit Claude Code Provider",
-    "editCodexProvider": "Edit Codex Provider",
-    "configError": "Configuration Error",
     "notConfigured": "Not configured for official website",
-    "applyToClaudePlugin": "Apply to Claude plugin",
-    "removeFromClaudePlugin": "Remove from Claude plugin",
-    "dragToReorder": "Drag to reorder",
     "dragHandle": "Drag to reorder",
     "searchPlaceholder": "Search name, notes, or URL...",
     "searchAriaLabel": "Search providers",
@@ -131,27 +98,12 @@
     "notes": "Notes",
     "notesPlaceholder": "e.g., Company dedicated account",
     "configJson": "Config JSON",
-    "writeCommonConfig": "Apply Common Config",
-    "editCommonConfigButton": "Edit common config",
-    "configJsonHint": "Please fill in complete Claude Code configuration",
-    "editCommonConfigTitle": "Edit common config snippet",
-    "editCommonConfigHint": "Common config snippet will be merged into all providers that enable it",
     "addProvider": "Add Provider",
     "sortUpdated": "Sort order updated"
   },
-  "claudeCode": {
-    "needsRouting": "Needs Routing",
-    "noRoutingSupport": "No Routing Support"
-  },
   "codex": {
-    "needsRouting": "Needs Routing",
-    "noRoutingSupport": "No Routing Support",
-    "officialRouting": "Official Account Routing",
-    "nativeLogin": "Codex Sign-in",
-    "followCodexLogin": "Follow Codex login",
     "followCodexLoginDescription": "The account changes with the current Codex CLI login",
     "openAiAccount": "OpenAI account",
-    "accountNotSelected": "No account selected",
     "chooseAccount": "Choose account",
     "accountStatusUnavailable": "Unable to load account details",
     "boundAccountUnavailable": "The linked account is unavailable",
@@ -163,10 +115,6 @@
     "modelModeDirect": "Direct",
     "modelModeProxy": "Model Mapping",
     "officialNotice": "Claude Desktop official providers use the built-in 1P sign-in. No API key or endpoint URL is required.",
-    "mode": "Model handling",
-    "modeDirect": "Direct",
-    "modeProxy": "Requires routing",
-    "modelMappingToggle": "Needs model mapping",
     "modelMappingOffHint": "Direct mode works only when the provider accepts Claude Desktop's three role IDs (claude-sonnet-* / claude-opus-* / claude-haiku-*); for any other model name (including legacy IDs like claude-3-5-sonnet-…), select Model Mapping.",
     "modelMappingOnHint": "Claude Desktop only accepts the three role IDs claude-sonnet-* / claude-opus-* / claude-haiku-*. In Model Mapping mode, CC Switch maps these roles to your provider's actual models and keeps local routing running while in use.",
     "routeMapTitle": "Model mapping",
@@ -181,12 +129,9 @@
     "supports1mLabel": "Declare 1M",
     "supports1mShort": "1M",
     "directModelListTitle": "Model List",
-    "directModelListCollapsedHint": "Native Claude model providers usually do not need this. Claude Desktop will fetch /v1/models automatically.",
     "directModelListHint": "Configure the Sonnet, Opus, and Haiku models available to Claude Desktop. Leave this empty to let Claude Desktop fetch /v1/models automatically. Checking 1M declares 1M context support.",
     "directModelInvalid": "Direct models must use Claude Desktop-recognized Sonnet / Opus / Haiku model IDs",
     "addModel": "Add model",
-    "addRoute": "Add model",
-    "routeInvalid": "Choose a model role and enter the requested model",
     "routesRequired": "At least one model mapping is required",
     "statusTitle": "Claude Desktop configuration needs attention",
     "statusUnsupported": "This platform does not support writing Claude Desktop 3P configuration yet.",
@@ -204,20 +149,13 @@
   },
   "notifications": {
     "providerAdded": "Provider added",
-    "providerSaved": "Provider configuration saved",
-    "providerDeleted": "Provider deleted successfully",
     "switchSuccess": "Switch successful!",
     "codexRestartRequired": "Switched successfully. Restart the client to apply changes.",
     "claudeDesktopRestartRequired": "Switched successfully. Restart Claude Desktop to apply changes.",
     "claudeDesktopProxyRestartRequired": "Switched successfully. Keep CC Switch running and restart Claude Desktop to apply changes.",
     "switchFailedTitle": "Switch failed",
     "switchFailed": "Switch failed: {{error}}",
-    "autoImported": "Default provider created from existing configuration",
     "addFailed": "Failed to add provider: {{error}}",
-    "saveFailed": "Save failed: {{error}}",
-    "saveFailedGeneric": "Save failed, please try again",
-    "appliedToClaudePlugin": "Applied to Claude plugin",
-    "removedFromClaudePlugin": "Removed from Claude plugin",
     "syncClaudePluginFailed": "Sync Claude plugin failed",
     "skipClaudeOnboardingFailed": "Failed to skip Claude Code first-run confirmation",
     "clearClaudeOnboardingSkipFailed": "Failed to restore Claude Code first-run confirmation",
@@ -235,8 +173,6 @@
     "proxyReasonFullUrl": "has full URL connection mode enabled",
     "proxyReasonManagedOAuth": "uses managed OAuth login (token injected by local routing)",
     "proxyReasonRoutingRequired": "requires local routing to process requests",
-    "openAIFormatHint": "This provider uses OpenAI-compatible format and requires the routing service to be enabled",
-    "copilotProxyHint": "GitHub Copilot as a Claude provider always requires local routing; routing automatically selects Chat Completions or Responses based on the current model.",
     "openLinkFailed": "Failed to open link",
     "backfillWarning": "Switched successfully, but failed to save changes back to the previous provider",
     "windowControlFailed": "Window control failed: {{error}}",
@@ -287,7 +223,6 @@
   },
   "settings": {
     "title": "Settings",
-    "general": "General",
     "tabGeneral": "General",
     "tabAuth": "Auth",
     "tabAdvanced": "Advanced",
@@ -341,7 +276,6 @@
         "enabled": "Enable Rectifier",
         "enabledDescription": "Master switch, all rectification features will be disabled when turned off",
         "requestGroup": "Request Rectification",
-        "responseGroup": "Response Rectification",
         "thinkingSignature": "Thinking Signature Rectification",
         "thinkingSignatureDescription": "When an Anthropic-type provider returns thinking signature incompatibility or illegal request errors, automatically removes incompatible thinking-related blocks and retries once with the same provider",
         "thinkingBudget": "Thinking Budget Rectification",
@@ -395,12 +329,10 @@
     "importExportHint": "Import or export database SQL backups for migration or restore (import supports only backups exported by CC Switch).",
     "exportConfig": "Export SQL Backup",
     "selectConfigFile": "Select SQL File",
-    "noFileSelected": "No configuration file selected.",
     "import": "Import",
     "importing": "Importing...",
     "importSuccess": "Import Successful!",
     "importFailed": "Import Failed",
-    "syncLiveFailed": "Imported, but failed to sync to the current provider. Please reselect the provider manually.",
     "importPartialSuccess": "Config imported, but failed to sync to the current provider.",
     "importPartialHint": "Please manually reselect the provider to refresh the live configuration.",
     "configExported": "Config exported to:",
@@ -410,7 +342,6 @@
     "backupId": "Backup ID",
     "backupManager": {
       "title": "Database Backups",
-      "description": "Automatic database snapshots for restoring to a previous state",
       "empty": "No backups yet",
       "restore": "Restore",
       "restoring": "Restoring...",
@@ -443,7 +374,6 @@
     "languageOptionChinese": "简体中文",
     "languageOptionEnglish": "English",
     "windowBehavior": "Window Behavior",
-    "windowBehaviorHint": "Configure window minimize and Claude plugin integration policies.",
     "launchOnStartup": "Launch on Startup",
     "launchOnStartupDescription": "Automatically run CC Switch when system starts",
     "silentStartup": "Silent Startup",
@@ -468,30 +398,21 @@
     "unifyCodexHistoryRestoreSkippedToggleOn": "Unified session history was re-enabled; restore skipped",
     "appVisibility": {
       "title": "Homepage Display",
-      "description": "Choose which apps to show on the homepage",
-      "claudeDesc": "Anthropic Claude Code CLI",
-      "codexDesc": "OpenAI Codex CLI",
-      "opencodeDesc": "OpenCode CLI"
+      "description": "Choose which apps to show on the homepage"
     },
-    "moduleVisibility": {},
     "configDirectoryOverride": "Configuration Directory Override (Advanced)",
     "configDirectoryDescription": "When using Claude Code or Codex in environments like WSL, you can manually specify the configuration directory to the one in WSL to keep provider data consistent with the main environment.",
     "appConfigDir": "CC Switch Configuration Directory",
     "appConfigDirDescription": "Customize the storage location for CC Switch configuration (point to cloud sync folder to enable config sync)",
     "browsePlaceholderApp": "e.g., C:\\Users\\Administrator\\.cc-switch",
     "claudeConfigDir": "Claude Code Configuration Directory",
-    "claudeConfigDirDescription": "Override Claude configuration directory (settings.json). Custom directories store .claude.json (MCP) inside the directory; the default ~/.claude directory keeps Claude Code's split ~/.claude.json path.",
     "codexConfigDir": "Codex Configuration Directory",
-    "codexConfigDirDescription": "Override Codex configuration directory.",
     "browsePlaceholderClaude": "e.g., /home/<your-username>/.claude",
     "browsePlaceholderCodex": "e.g., /home/<your-username>/.codex",
     "browseDirectory": "Browse Directory",
     "resetDefault": "Reset to default directory (takes effect after saving)",
     "aboutHint": "View version information and update status.",
     "portableMode": "Portable mode: updates require manual download.",
-    "updateBadge": "Update available",
-    "viewReleaseNotes": "View release notes for this version",
-    "viewCurrentReleaseNotes": "View current version release notes",
     "importFailedError": "Import config failed: {{message}}",
     "exportFailedError": "Export config failed:",
     "restartRequired": "Restart Required",
@@ -502,7 +423,6 @@
     "devModeRestartHint": "Dev Mode: Automatic restart not supported, please manually restart the application.",
     "saving": "Saving...",
     "globalProxy": {
-      "label": "Global Proxy",
       "hint": "Proxy all requests (API, Skills download, etc.). When local routing is enabled, app traffic is also routed through this proxy. Leave empty for direct connection.",
       "username": "Username (optional)",
       "password": "Password (optional)",
@@ -523,45 +443,19 @@
     "codexAuthBackupRestoreFailed": "Failed to restore the Codex login"
   },
   "apps": {
-    "claude": "Claude",
     "claudeCode": "Claude Code",
     "claudeDesktop": "Claude Desktop",
-    "claude-desktop": "Claude Desktop",
     "codex": "Codex"
   },
   "appSwitcher": {
     "more": "More apps"
   },
-  "console": {
-    "providerSwitchReceived": "Received provider switch event:",
-    "setupListenerFailed": "Failed to setup provider switch listener:",
-    "updateProviderFailed": "Update provider failed:",
-    "autoImportFailed": "Auto import default configuration failed:",
-    "openLinkFailed": "Failed to open link:",
-    "getVersionFailed": "Failed to get version info:",
-    "loadSettingsFailed": "Failed to load settings:",
-    "getConfigPathFailed": "Failed to get config path:",
-    "getConfigDirFailed": "Failed to get config directory:",
-    "detectPortableFailed": "Failed to detect portable mode:",
-    "saveSettingsFailed": "Failed to save settings:",
-    "updateFailed": "Update failed:",
-    "checkUpdateFailed": "Check for updates failed:",
-    "openConfigFolderFailed": "Failed to open config folder:",
-    "selectConfigDirFailed": "Failed to select config directory:",
-    "getDefaultConfigDirFailed": "Failed to get default config directory:",
-    "openReleaseNotesFailed": "Failed to open release notes:"
-  },
   "providerForm": {
-    "supplierName": "Provider Name",
-    "supplierNameRequired": "Provider Name *",
-    "supplierNamePlaceholder": "e.g., Anthropic Official",
-    "websiteUrl": "Website URL",
     "websiteUrlPlaceholder": "https://example.com (optional)",
     "apiEndpoint": "API Endpoint",
     "apiEndpointPlaceholder": "https://your-api-endpoint.com",
     "codexApiEndpointPlaceholder": "https://your-api-endpoint.com/v1",
     "manageAndTest": "Manage & Test",
-    "configContent": "Config Content",
     "officialNoApiKey": "Official login does not require API Key, save directly",
     "codexOfficialNoApiKey": "Official does not require API Key, save directly",
     "codexApiKeyAutoFill": "Just fill in here, auth.json below will be auto-filled",
@@ -573,19 +467,12 @@
     "officialHint": "💡 Official provider uses browser login, no API Key needed",
     "getApiKey": "Get API Key",
     "parameterConfig": "Parameter Config - {{name}} *",
-    "mainModel": "Main Model (optional)",
-    "mainModelPlaceholder": "e.g., GLM-4.6",
-    "fastModel": "Fast Model (optional)",
-    "fastModelPlaceholder": "e.g., GLM-4.5-Air",
-    "modelHint": "💡 Leave blank to use provider's default model",
     "apiHint": "💡 Fill in Claude API compatible service endpoint, avoid trailing slash",
     "apiHintOAI": "💡 Fill in OpenAI Chat Completions compatible service endpoint, avoid trailing slash",
     "apiHintGeminiNative": "💡 Prefer a Gemini Native base URL such as https://generativelanguage.googleapis.com or https://generativelanguage.googleapis.com/v1beta; the proxy will append models/*:generateContent automatically",
     "codexApiHint": "💡 Fill in service endpoint compatible with OpenAI Response format",
     "fillSupplierName": "Please fill in provider name",
-    "fillConfigContent": "Please fill in configuration content",
     "fillParameter": "Please fill in {{label}}",
-    "fillTemplateValue": "Please fill in {{label}}",
     "endpointRequired": "API endpoint is required for non-official providers",
     "apiKeyRequired": "API Key is required for non-official providers",
     "softValidation": {
@@ -593,14 +480,6 @@
       "hint": "Save anyway? Switching to this provider may fail; you can fill these in later.",
       "saveAnyway": "Save anyway"
     },
-    "configJsonError": "Config JSON format error, please check syntax",
-    "authJsonRequired": "auth.json must be a JSON object",
-    "authJsonError": "auth.json format error, please check JSON syntax",
-    "fillAuthJson": "Please fill in auth.json configuration",
-    "fillApiKey": "Please fill in OPENAI_API_KEY",
-    "visitWebsite": "Visit {{url}}",
-    "anthropicModel": "Main Model",
-    "anthropicSmallFastModel": "Fast Model",
     "apiFormat": "Upstream Format",
     "apiFormatHint": "Pick Anthropic Messages when your provider is natively an Anthropic Messages API (direct, no format conversion); pick Chat when it uses Chat Completions; pick Responses when it uses the Responses API; pick Gemini Native when it uses Gemini generateContent. Chat, Responses, and Gemini Native require routing takeover to convert to Anthropic Messages.",
     "customUserAgent": "Custom User-Agent",
@@ -615,29 +494,18 @@
     "localProxyBodyOverrides": "Body overrides",
     "localProxyBodyOverridesInvalidDetail": "Body overrides format error: {{error}}",
     "fullUrlLabel": "Full URL",
-    "fullUrlEnabled": "Full URL Mode",
-    "fullUrlDisabled": "Mark as Full URL",
     "fullUrlHint": "💡 Enter the full request URL. This mode requires routing to be enabled, and routing will use the URL as-is without appending a path",
     "fullUrlHintGeminiNative": "💡 In Gemini Native full URL mode, two inputs are supported: 1. official/structured Gemini URLs, which will still be normalized to the requested model and streaming method; 2. opaque custom relay URLs, which will be used mostly as-is with only query parameters appended",
     "apiFormatAnthropic": "Anthropic Messages (Native)",
     "apiFormatOpenAIChat": "OpenAI Chat Completions (Requires routing)",
     "apiFormatOpenAIResponses": "OpenAI Responses API (Requires routing)",
     "apiFormatGeminiNative": "Gemini Native generateContent (Requires routing)",
-    "codexApiFormatResponses": "OpenAI Responses API (Native)",
-    "codexApiFormatOpenAIChat": "OpenAI Chat Completions (Requires routing)",
-    "codexApiFormatHint": "Select the Codex API format actually supported by this provider; the config stays on Responses for newer Codex versions, while Chat Completions is converted through local routing.",
     "authField": "Auth Field",
     "authFieldAuthToken": "ANTHROPIC_AUTH_TOKEN (Default)",
     "authFieldApiKey": "ANTHROPIC_API_KEY",
     "authFieldHint": "Select the authentication env variable name for the config",
     "apiHintResponses": "💡 Fill in OpenAI Responses API compatible service endpoint, avoid trailing slash",
-    "anthropicDefaultHaikuModel": "Default Haiku Model",
-    "anthropicDefaultSonnetModel": "Default Sonnet Model",
-    "anthropicDefaultOpusModel": "Default Opus Model",
     "modelPlaceholder": "",
-    "smallModelPlaceholder": "",
-    "haikuModelPlaceholder": "",
-    "modelHelper": "Optional: Specify default Claude model to use, leave blank to use system default.",
     "modelMappingLabel": "Model Mapping",
     "modelMappingHint": "Display names only affect the /model menu; 1M is only a Claude Code context-capability declaration.",
     "modelRoleLabel": "Model role",
@@ -663,7 +531,6 @@
     "categoryAggregation": "Aggregation",
     "categoryThirdParty": "Third Party",
     "fetchModels": "Fetch Models",
-    "fetchingModels": "Fetching...",
     "searchModelPlaceholder": "Search models...",
     "searchModelEmpty": "No matching models.",
     "searchModelAriaLabel": "Select model",
@@ -698,9 +565,7 @@
     "lastSuccess": "Last success"
   },
   "copilot": {
-    "authSection": "GitHub Copilot Authentication",
     "authStatus": "Authentication Status",
-    "authenticated": "Authenticated as {{username}}",
     "notAuthenticated": "Not authenticated",
     "loginWithGitHub": "Login with GitHub",
     "githubAccount": "GitHub account",
@@ -711,11 +576,6 @@
     "statusLoadFailed": "Failed to load GitHub Copilot account status. Please retry.",
     "waitingForAuth": "Waiting for authorization...",
     "enterCode": "Please enter the code in your browser:",
-    "logout": "Logout",
-    "authSuccess": "GitHub Copilot authentication successful",
-    "authFailed": "Authentication failed: {{error}}",
-    "authTimeout": "Authentication timed out, please try again",
-    "tokenExpired": "Token expired, please re-authenticate",
     "accountCount": "{{count}} account(s)",
     "selectAccount": "Select Account",
     "selectAccountPlaceholder": "Select a GitHub account",
@@ -748,10 +608,8 @@
     "enterCode": "Enter the code in your browser:",
     "accountCount": "{{count}} account(s)",
     "selectAccount": "Select account",
-    "chatgptAccount": "ChatGPT account",
     "accountToUse": "Account to use",
     "signInMethod": "Sign-in method",
-    "manageAccounts": "Manage accounts",
     "selectAccountPlaceholder": "Choose a ChatGPT account",
     "officialAccountPlaceholder": "Choose a sign-in method",
     "addOrManageAccounts": "Add or manage ChatGPT accounts…",
@@ -809,8 +667,6 @@
     "testSpeed": "Test",
     "testing": "Testing",
     "addEndpointPlaceholder": "https://api.example.com",
-    "done": "Done",
-    "noEndpoints": "No endpoints",
     "failed": "Failed",
     "enterValidUrl": "Please enter a valid URL",
     "invalidUrlFormat": "Invalid URL format",
@@ -818,12 +674,7 @@
     "urlExists": "This URL already exists",
     "saveFailed": "Save failed, please try again",
     "loadEndpointsFailed": "Failed to load custom endpoints:",
-    "addEndpointFailed": "Failed to add custom endpoint:",
-    "removeEndpointFailed": "Failed to remove custom endpoint:",
-    "removeFailed": "Remove failed: {{error}}",
-    "updateLastUsedFailed": "Failed to update endpoint last used time",
     "pleaseAddEndpoint": "Please add an endpoint first",
-    "testUnavailable": "Speed test unavailable",
     "noResult": "No result returned",
     "testFailed": "Speed test failed: {{error}}",
     "empty": "No endpoints"
@@ -848,8 +699,6 @@
     "extractNoCommonConfig": "No common config available to extract from editor",
     "extractFailed": "Extract failed: {{error}}",
     "saveFailed": "Save failed: {{error}}",
-    "modelNameHint": "Specify the model to use, will be auto-updated in config.toml",
-    "modelName": "Model Name",
     "upstreamFormatLabel": "Upstream Format",
     "upstreamFormatHint": "Pick Responses when your provider is natively a Responses API (direct, no format conversion); pick Chat when it uses the Chat Completions protocol; pick Anthropic Messages when it only offers the native Anthropic Messages protocol. Chat and Anthropic Messages both require routing takeover to convert to Responses.",
     "upstreamFormatChat": "Chat Completions (routing required)",
@@ -869,17 +718,9 @@
     "promptCacheRoutingEnabled": "Enabled",
     "promptCacheRoutingDisabled": "Disabled",
     "promptCacheRoutingHint": "Auto sends prompt_cache_key only to known-compatible upstreams. Enable it for other compatible gateways, or disable it if a strict gateway rejects unknown fields with HTTP 400. Only a stable client-provided session ID is used.",
-    "upstreamModelName": "Upstream Model Name",
-    "upstreamModelNameHint": "For Chat format, enter the real upstream model here; routing converts Codex Responses requests to Chat Completions while keeping this model.",
-    "modelNamePlaceholder": "e.g., gpt-5-codex",
     "contextWindow1M": "1M Context Window",
-    "contextWindow": "Context Window",
     "contextWindowPlaceholder": "e.g., 128000",
     "autoCompactLimit": "Auto Compact Limit",
-    "autoCompactLimitPlaceholder": "e.g., 90000",
-    "autoCompactLimitHint": "Auto-compacts history when context reaches this token limit",
-    "modelMetadataAdvanced": "Model Metadata Advanced Options",
-    "modelMetadataAdvancedHint": "Overrides Codex metadata for unknown models; clearing a field removes the matching config.toml entry.",
     "defaultModelLabel": "Default Model",
     "defaultModelPlaceholder": "e.g. gpt-5.6-sol",
     "defaultModelHint": "The model Codex requests by default; change it anytime without waiting for a preset update. If left empty while model mapping is configured, the first mapping row is used.",
@@ -888,9 +729,7 @@
     "modelMappingTitle": "Model Mapping",
     "modelMappingHint": "Generates Codex model_catalog_json so /model can show these third-party model names; entries are saved exactly as listed. Codex must be restarted to refresh the model list after changes.",
     "addCatalogModel": "Add Model",
-    "catalogDisplayName": "Display Name",
     "catalogDisplayNamePlaceholder": "e.g., DeepSeek V4 Flash",
-    "catalogModelId": "Model ID",
     "catalogModelPlaceholder": "e.g., deepseek-v4-flash",
     "catalogColumnDisplay": "Menu Display Name",
     "catalogColumnModel": "Actual Request Model",
@@ -932,18 +771,11 @@
     "quit": "Quit"
   },
   "errors": {
-    "usage_query_failed": "Usage query failed",
     "configLoadFailedTitle": "Configuration Load Failed",
     "configLoadFailedMessage": "Unable to read configuration file:\n{{path}}\n\nError details:\n{{detail}}\n\nPlease check if the JSON is valid, or restore from a backup file (e.g., config.json.bak) in the same directory.\n\nThe app will exit so you can fix this.",
     "frontendCrashTitle": "Something went wrong in the interface",
     "frontendCrashMessage": "An attempt was made to write the error to the application diagnostic log. Reload the interface, and attach the log when opening an issue if the problem continues.",
     "reloadInterface": "Reload interface"
-  },
-  "presetSelector": {
-    "title": "Select Configuration Type",
-    "customDescription": "Manually configure provider, requires complete configuration",
-    "officialDescription": "Official login, no API Key required",
-    "presetDescription": "Use preset configuration, only API Key required"
   },
   "deeplink": {
     "confirmImport": "Confirm Import Provider",
@@ -982,19 +814,10 @@
   "iconPicker": {
     "search": "Search Icons",
     "searchPlaceholder": "Enter icon name...",
-    "noResults": "No matching icons found",
-    "category": {
-      "aiProvider": "AI Providers",
-      "cloud": "Cloud Platforms",
-      "tool": "Dev Tools",
-      "other": "Other"
-    }
+    "noResults": "No matching icons found"
   },
   "providerIcon": {
-    "label": "Icon",
-    "colorLabel": "Icon Color",
     "selectIcon": "Select Icon",
-    "preview": "Preview",
     "clickToChange": "Click to change icon",
     "clickToSelect": "Click to select icon"
   },
@@ -1004,7 +827,6 @@
   "health": {
     "operational": "Operational",
     "degraded": "Degraded",
-    "failed": "Failed",
     "circuitOpen": "Circuit Open",
     "consecutiveFailures": "{{count}} consecutive failures"
   },
@@ -1031,7 +853,6 @@
       "waitingFirstRequest": "Current Provider: Waiting for first request...",
       "stoppedTitle": "Routing Service Stopped",
       "stoppedDescription": "Use the toggle above to start the service",
-      "openSettings": "Configure Routing Service",
       "stats": {
         "activeConnections": "Active Connections",
         "totalRequests": "Total Requests",
@@ -1040,22 +861,9 @@
       }
     },
     "settings": {
-      "title": "Routing Service Settings",
-      "description": "Configure local routing server listening address, port and runtime parameters. Changes take effect immediately after saving.",
-      "alert": {
-        "autoApply": "Changes will be automatically synced to the running routing service without manual restart."
-      },
       "basic": {
         "title": "Basic Settings",
         "description": "Configure routing service listening address and port."
-      },
-      "advanced": {
-        "title": "Advanced Parameters",
-        "description": "Control request stability and logging."
-      },
-      "timeout": {
-        "title": "Timeout Settings",
-        "description": "Configure timeout for streaming and non-streaming requests."
       },
       "fields": {
         "listenAddress": {
@@ -1068,47 +876,10 @@
           "placeholder": "15721",
           "description": "Port number the routing server listens on (1024 ~ 65535)"
         },
-        "maxRetries": {
-          "label": "Max Retries",
-          "placeholder": "3",
-          "description": "Number of retries on request failure (0 ~ 10)"
-        },
-        "requestTimeout": {
-          "label": "Request Timeout (sec)",
-          "placeholder": "0 (unlimited) or 300",
-          "description": "Maximum wait time for a single request (0 = unlimited, or 10 ~ 600 seconds)"
-        },
         "enableLogging": {
           "label": "Record Request Usage",
           "description": "Write routing request usage and status to the local statistics database"
-        },
-        "streamingFirstByteTimeout": {
-          "label": "Streaming First Byte Timeout (sec)",
-          "description": "Maximum time to wait for the first data chunk"
-        },
-        "streamingIdleTimeout": {
-          "label": "Streaming Idle Timeout (sec)",
-          "description": "Maximum interval between data chunks"
-        },
-        "nonStreamingTimeout": {
-          "label": "Non-Streaming Timeout (sec)",
-          "description": "Total timeout for non-streaming requests"
         }
-      },
-      "validation": {
-        "addressInvalid": "Please enter a valid IP address",
-        "portMin": "Port must be greater than 1024",
-        "portMax": "Port must be less than 65535",
-        "retryMin": "Retry count cannot be negative",
-        "retryMax": "Retry count cannot exceed 10",
-        "timeoutNonNegative": "Timeout cannot be negative",
-        "timeoutMax": "Timeout cannot exceed 600 seconds",
-        "timeoutRange": "Please enter 0 or a value between 10-600",
-        "streamingTimeoutMin": "Timeout must be at least 5 seconds",
-        "streamingTimeoutMax": "Timeout cannot exceed 300 seconds"
-      },
-      "actions": {
-        "save": "Save Configuration"
       },
       "toast": {
         "saved": "Routing configuration saved",
@@ -1120,7 +891,6 @@
       "configSaveFailed": "Failed to save configuration",
       "restartRequired": "Restart routing service for address or port changes to take effect"
     },
-    "switchFailed": "Switch failed: {{error}}",
     "takeover": {
       "hint": "Select apps to route — once enabled, requests from that app will go through local routing",
       "enabled": "{{app}} routing enabled",
@@ -1145,15 +915,10 @@
       "noAvailableProviders": "No providers available to add",
       "empty": "Failover queue is empty. Add providers to enable automatic failover.",
       "orderHint": "Queue order matches the provider list order on the Home page. Reorder providers on the Home page to change priority.",
-      "dragHint": "Drag providers to adjust failover order. Lower numbers have higher priority.",
-      "toggleEnabled": "Enable/Disable",
       "addSuccess": "Added to failover queue",
       "addFailed": "Failed to add",
       "removeSuccess": "Removed from failover queue",
-      "removeFailed": "Failed to remove",
-      "reorderSuccess": "Queue order updated",
-      "reorderFailed": "Failed to update order",
-      "toggleFailed": "Failed to update status"
+      "removeFailed": "Failed to remove"
     },
     "autoFailover": {
       "info": "When the failover queue has multiple providers, the system will try them in priority order when requests fail. When a provider reaches the consecutive failure threshold, the circuit breaker will open and skip it temporarily.",
@@ -1172,15 +937,6 @@
       "errorRateHint": "Open circuit breaker when error rate exceeds this value",
       "minRequests": "Minimum Requests",
       "minRequestsHint": "Minimum requests before calculating error rate",
-      "explanationTitle": "How It Works",
-      "failureThresholdLabel": "Failure Threshold",
-      "failureThresholdExplain": "Circuit breaker opens after this many consecutive failures, making the provider temporarily unavailable",
-      "timeoutLabel": "Recovery Wait Time",
-      "timeoutExplain": "After circuit opens, wait this long before trying half-open state",
-      "successThresholdLabel": "Recovery Success Threshold",
-      "successThresholdExplain": "In half-open state, close circuit breaker after this many successes, making provider available again",
-      "errorRateLabel": "Error Rate Threshold",
-      "errorRateExplain": "Open circuit breaker when error rate exceeds this value, even if failure threshold not reached",
       "maxRetries": "Max Retries",
       "timeoutSettings": "Timeout Settings",
       "streamingFirstByte": "Streaming First Byte Timeout",
@@ -1258,19 +1014,7 @@
   },
   "proxyConfig": {
     "proxyEnabled": "Routing Master Switch",
-    "appTakeover": "Routing Enabled",
-    "perAppConfig": "Per-App Config",
-    "circuitBreaker": "Circuit Breaker",
-    "circuitBreakerSettings": "Circuit Breaker Settings",
-    "failureThreshold": "Failure Threshold",
-    "successThreshold": "Success Threshold",
-    "recoveryTimeout": "Recovery Timeout",
-    "errorRateThreshold": "Error Rate Threshold",
-    "minRequests": "Min Requests",
-    "timeoutConfig": "Timeout Config",
-    "streamingFirstByte": "Streaming First Byte Timeout",
-    "streamingIdle": "Streaming Idle Timeout",
-    "nonStreaming": "Non-Streaming Timeout"
+    "appTakeover": "Routing Enabled"
   },
   "env": {
     "warning": {

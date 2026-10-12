@@ -7,15 +7,8 @@ export interface DeepLinkImportRequest {
   resource: ResourceType;
 
   // Common fields
-  app?:
-    | "claude"
-    | "codex"
-    | "gemini"
-    | "grokbuild"
-    | "opencode"
-    | "openclaw"
-    | "hermes"
-    | "pi";
+  // 外部输入也可能指向退役应用，由导入校验负责拒绝。
+  app?: string;
   name?: string;
   enabled?: boolean;
 

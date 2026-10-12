@@ -250,31 +250,30 @@ describe("useProviderActions", () => {
     expect(switchProviderMutateAsync).toHaveBeenCalledWith(provider.id);
   });
 
-  it("warns for Grok providers that require the Responses router", async () => {
+  it("warns for Codex providers that require the Responses router", async () => {
     switchProviderMutateAsync.mockResolvedValue(undefined);
     const { wrapper } = createWrapper();
     const providers = [
       createProvider({
-        id: "grok-chat",
+        id: "codex-chat",
         category: "custom",
         meta: { apiFormat: "openai_chat" },
       }),
       createProvider({
-        id: "grok-anthropic",
+        id: "codex-anthropic",
         category: "custom",
         meta: { apiFormat: "anthropic" },
       }),
       createProvider({
-        id: "grok-full-url",
+        id: "codex-full-url",
         category: "custom",
         meta: { isFullUrl: true },
       }),
     ];
 
-    const { result } = renderHook(
-      () => useProviderActions("grokbuild", false),
-      { wrapper },
-    );
+    const { result } = renderHook(() => useProviderActions("codex", false), {
+      wrapper,
+    });
 
     for (const provider of providers) {
       await act(async () => {

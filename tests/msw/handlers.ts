@@ -185,8 +185,6 @@ export const handlers = [
     success({
       claude: false,
       codex: false,
-      gemini: false,
-      grokbuild: false,
     }),
   ),
 
@@ -314,8 +312,6 @@ export const handlers = [
     success({
       claude: false,
       codex: false,
-      gemini: false,
-      grokbuild: false,
     }),
   ),
 

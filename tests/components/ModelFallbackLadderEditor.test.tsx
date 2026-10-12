@@ -43,21 +43,13 @@ describe("model fallback helpers", () => {
     expect(
       resolveProviderOutboundModels("codex", { config: "not = [valid" }),
     ).toEqual([]);
-    expect(resolveProviderOutboundModels("gemini", { env: {} })).toEqual([]);
+    expect(resolveProviderOutboundModels("claude", { env: {} })).toEqual([]);
   });
 
-  it("reads the Gemini outbound model from env", () => {
-    expect(
-      resolveProviderOutboundModels("gemini", {
-        env: { GEMINI_MODEL: " gemini-3.5-flash " },
-      }),
-    ).toEqual(["gemini-3.5-flash"]);
-  });
-
-  /// 空 config = 官方 xAI OAuth，不能被 parseGrokBuildConfig 的默认值兜出一个假模型。
+  /// 空 config = 官方 xAI OAuth，不能凭空兜底出一个假模型。
   it("reads the Grok upstream model but never invents one for official OAuth", () => {
     expect(
-      resolveProviderOutboundModels("grokbuild", {
+      resolveProviderOutboundModels("codex", {
         config: [
           "[models]",
           'default = "grok-profile"',
@@ -68,9 +60,7 @@ describe("model fallback helpers", () => {
         ].join("\n"),
       }),
     ).toEqual(["x-ai/grok-4.5"]);
-    expect(resolveProviderOutboundModels("grokbuild", { config: "" })).toEqual(
-      [],
-    );
+    expect(resolveProviderOutboundModels("codex", { config: "" })).toEqual([]);
   });
 
   /// 后端 `chain_for` 是精确匹配；对不上就完全不降级，必须能被识别出来。

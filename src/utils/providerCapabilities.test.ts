@@ -257,10 +257,10 @@ describe("providerNeedsRouting", () => {
       ).toBe(true);
     });
 
-    it("grokbuild 下 xai_oauth 需要路由", () => {
+    it("Claude 下 xai_oauth 需要路由", () => {
       expect(
         providerNeedsRouting(
-          "grokbuild",
+          "claude",
           mkProvider({
             meta: { providerType: "xai_oauth", apiFormat: "openai_responses" },
           }),

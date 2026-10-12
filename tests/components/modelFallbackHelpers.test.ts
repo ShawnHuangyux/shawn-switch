@@ -108,10 +108,10 @@ describe("resolveProviderOutboundModels — 其他 app", () => {
     ).toEqual(["claude-haiku-4-5", "claude-opus-5"]);
   });
 
-  it("grokbuild 空配置不兜底出 grok-4.5（官方 OAuth 没有自定义出站模型）", () => {
-    expect(
-      resolveProviderOutboundModels("grokbuild", { config: "  " }),
-    ).toEqual([]);
+  it("codex 空配置不兜底出 grok-4.5（官方 OAuth 没有自定义出站模型）", () => {
+    expect(resolveProviderOutboundModels("codex", { config: "  " })).toEqual(
+      [],
+    );
   });
 });
 

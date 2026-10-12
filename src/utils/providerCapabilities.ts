@@ -109,7 +109,7 @@ export function supportsOfficialProxyTakeover(
  *
  * - Claude Desktop 的普通供应商按 direct/proxy 模式判定；托管 OAuth 没有
  *   direct 逃生口（后端同样拒绝），始终需要本地路由。
- * - claude / codex / grokbuild 的托管 OAuth 同样恒需路由；非 OAuth 则按
+ * - claude / codex 的托管 OAuth 同样恒需路由；非 OAuth 则按
  *   各自原生格式及完整 URL 模式判断是否需要本地处理。
  */
 export function providerNeedsRouting(
@@ -129,7 +129,7 @@ export function providerNeedsRouting(
     return isManagedOAuth || provider.meta?.claudeDesktopMode === "proxy";
   }
 
-  if (appId !== "claude" && appId !== "codex" && appId !== "grokbuild") {
+  if (appId !== "claude" && appId !== "codex") {
     return false;
   }
 
@@ -142,7 +142,7 @@ export function providerNeedsRouting(
     return provider.meta?.isFullUrl === true || (!!fmt && fmt !== "anthropic");
   }
 
-  if (appId === "codex" || appId === "grokbuild") {
+  if (appId === "codex") {
     const fmt = provider.meta?.apiFormat;
     // Codex 原生是 Responses，仅 Chat / Anthropic 需要转换（Responses 直连）。
     if (

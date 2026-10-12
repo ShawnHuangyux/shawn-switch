@@ -89,7 +89,6 @@ const createSettingsFormMock = (overrides: Record<string, unknown> = {}) => ({
     skipClaudeOnboarding: true,
     claudeConfigDir: "/claude",
     codexConfigDir: "/codex",
-    geminiConfigDir: "/gemini",
     language: "zh",
   },
   isLoading: false,
@@ -108,7 +107,6 @@ const createDirectorySettingsMock = (
     appConfig: "/home/mock/.cc-switch",
     claude: "/default/claude",
     codex: "/default/codex",
-    gemini: "/default/gemini",
   },
   isLoading: false,
   initialAppConfigDir: undefined,
@@ -154,7 +152,6 @@ describe("useSettings hook", () => {
       skipClaudeOnboarding: true,
       claudeConfigDir: "/server/claude",
       codexConfigDir: "/server/codex",
-      geminiConfigDir: "/server/gemini",
       language: "zh",
     };
 
@@ -246,7 +243,6 @@ describe("useSettings hook", () => {
       enableClaudePluginIntegration: false,
       claudeConfigDir: "/server/claude",
       codexConfigDir: undefined,
-      geminiConfigDir: "/server/gemini",
       language: "en",
     };
     useSettingsQueryMock.mockReturnValue({

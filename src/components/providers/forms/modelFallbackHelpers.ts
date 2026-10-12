@@ -1,9 +1,6 @@
 import type { AppId } from "@/lib/api/types";
 import type { ModelFallbackPolicy } from "@/types";
-import {
-  extractGrokUpstreamModel,
-  parseGrokBuildConfig,
-} from "@/utils/grokBuildConfig";
+import { extractGrokUpstreamModel } from "@/utils/grokBuildConfig";
 import { extractCodexModelName } from "@/utils/providerConfigUtils";
 
 const CLAUDE_MODEL_ENV_KEYS = [
@@ -32,7 +29,7 @@ function readTopLevelModel(
   return typeof model === "string" && model.trim() ? model : undefined;
 }
 
-/** codex / grokbuild 把 config.toml 原文存在 `settingsConfig.config` 里。 */
+/** Codex 把 config.toml 原文存在 `settingsConfig.config` 里。 */
 function readConfigToml(
   settingsConfig: Record<string, unknown> | undefined,
 ): string {
@@ -57,9 +54,6 @@ export function resolveProviderOutboundModels(
     case "claude":
       values = CLAUDE_MODEL_ENV_KEYS.map((key) => readEnv(settingsConfig, key));
       break;
-    case "gemini":
-      values = [readEnv(settingsConfig, "GEMINI_MODEL")];
-      break;
     case "codex": {
       // 三级回退必须与后端 `codex_provider_upstream_model` 完全一致：
       // 顶层 JSON `model` → Grok 形状 TOML → 普通 Codex TOML。少任何一级，
@@ -71,16 +65,6 @@ export function resolveProviderOutboundModels(
           extractGrokUpstreamModel(config) ??
           extractCodexModelName(config),
       ];
-      break;
-    }
-    case "grokbuild": {
-      // Grok 存的是 Grok 原生 TOML（[models].default + [model."x"]）。
-      // 空 config = 官方 xAI OAuth，没有自定义出站模型；此时不能用
-      // parseGrokBuildConfig 的默认值兜底，否则会凭空报出一个 grok-4.5。
-      const config = readConfigToml(settingsConfig);
-      values = config.trim()
-        ? [parseGrokBuildConfig(config).upstreamModel]
-        : [];
       break;
     }
     default:

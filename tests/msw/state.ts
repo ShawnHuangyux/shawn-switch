@@ -1,10 +1,5 @@
 import type { AppId } from "@/lib/api/types";
-import type {
-  Provider,
-  SessionMessage,
-  SessionMeta,
-  Settings,
-} from "@/types";
+import type { Provider, SessionMessage, SessionMeta, Settings } from "@/types";
 import { deepClone } from "@/utils/deepClone";
 
 type ProvidersByApp = Record<AppId, Record<string, Provider>>;
@@ -48,30 +43,12 @@ const createDefaultProviders = (): ProvidersByApp => ({
       createdAt: Date.now() + 1,
     },
   },
-  gemini: {
-    "gemini-1": {
-      id: "gemini-1",
-      name: "Gemini Default",
-      settingsConfig: {
-        env: {
-          GEMINI_API_KEY: "test-key",
-          GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.googleapis.com",
-        },
-      },
-      category: "official",
-      sortIndex: 0,
-      createdAt: Date.now(),
-    },
-  },
-  grokbuild: {},
 });
 
 const createDefaultCurrent = (): CurrentProviderState => ({
   claude: "claude-1",
   "claude-desktop": "",
   codex: "codex-1",
-  gemini: "gemini-1",
-  grokbuild: "",
 });
 
 let providers = createDefaultProviders();
@@ -152,7 +129,6 @@ export const resetProviderState = () => {
     language: "zh",
   };
   appConfigDirOverride = null;
-
 };
 
 export const getProviders = (appType: AppId) =>

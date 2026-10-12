@@ -18,10 +18,7 @@ export const DEFAULT_VISIBLE_APPS: VisibleApps = {
   codex: true,
 };
 
-export type ProxyAppId = Extract<
-  AppId,
-  "claude" | "codex" | "gemini" | "grokbuild"
->;
+export type ProxyAppId = Extract<AppId, "claude" | "codex">;
 
 /** Apps with a complete local gateway + failover data plane. */
 export const PROXY_APP_IDS: ProxyAppId[] = ["claude", "codex"];
@@ -34,9 +31,9 @@ export function isProxyAppId(appId: string): appId is ProxyAppId {
 export function supportsModelFallback(
   appId: string,
   providerCategory?: string,
-): appId is Extract<ProxyAppId, "claude" | "codex" | "grokbuild"> {
+): appId is ProxyAppId {
   return (
-    (appId === "claude" || appId === "codex" || appId === "grokbuild") &&
+    isProxyAppId(appId) &&
     !(appId === "codex" && providerCategory === "official")
   );
 }

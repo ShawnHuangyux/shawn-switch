@@ -238,7 +238,7 @@ describe("AddProviderDialog", () => {
     });
   });
 
-  it("新建 Grok Build 自定义供应商时不补默认 Grok 图标", async () => {
+  it("新建使用 Grok TOML 的 Codex 供应商时不补默认图标", async () => {
     const handleSubmit = vi.fn().mockResolvedValue(undefined);
 
     mockFormValues = {
@@ -265,7 +265,7 @@ context_window = 500000
       <AddProviderDialog
         open
         onOpenChange={vi.fn()}
-        appId="grokbuild"
+        appId="codex"
         onSubmit={handleSubmit}
       />,
     );

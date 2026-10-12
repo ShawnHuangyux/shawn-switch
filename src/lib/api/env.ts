@@ -8,7 +8,7 @@ export async function checkEnvConflicts(app: string): Promise<EnvConflict[]> {
 export async function checkAllEnvConflicts(): Promise<
   Record<string, EnvConflict[]>
 > {
-  const apps = ["claude", "codex", "gemini", "grokbuild"];
+  const apps = ["claude", "codex"];
   const entries = await Promise.all(
     apps.map(async (app) => {
       try {

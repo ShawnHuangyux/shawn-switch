@@ -22,7 +22,7 @@ const COPILOT_UNIT_PREMIUM: &str = "requests";
 /// Commands receiving an `app` parameter must reject retired apps (trim-plan 3.1.3):
 /// parse succeeds for old data, but no management action should run for them.
 fn ensure_app_active(app_type: &AppType) -> Result<(), String> {
-    if app_type.is_retired() {
+    if !app_type.is_managed() {
         return Err(AppError::localized(
             "app_retired",
             format!("该应用已退役，不再受 CC Switch 管理: {}", app_type.as_str()),

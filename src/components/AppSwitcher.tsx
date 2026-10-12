@@ -27,20 +27,16 @@ interface AppSwitcherProps {
 
 const STORAGE_KEY = "cc-switch-last-app";
 
-const APP_ICON_NAME: Record<AppId, string> = {
+const APP_ICON_NAME: Partial<Record<AppId, string>> = {
   claude: "claude",
   "claude-desktop": "claude",
   codex: "openai",
-  gemini: "gemini",
-  grokbuild: "grok",
 };
 
-const APP_DISPLAY_NAME: Record<AppId, string> = {
+const APP_DISPLAY_NAME: Partial<Record<AppId, string>> = {
   claude: "Claude Code",
   "claude-desktop": "Claude Desktop",
   codex: "Codex",
-  gemini: "Gemini",
-  grokbuild: "Grok Build",
 };
 
 /** 应用图标 + 角标（Claude Code / Desktop 用角标区分终端与桌面） */
@@ -50,8 +46,8 @@ function AppGlyph({ app, isActive }: { app: AppId; isActive: boolean }) {
   return (
     <span className="relative inline-flex shrink-0">
       <ProviderIcon
-        icon={APP_ICON_NAME[app]}
-        name={APP_DISPLAY_NAME[app]}
+        icon={APP_ICON_NAME[app] ?? app}
+        name={APP_DISPLAY_NAME[app] ?? app}
         size={20}
       />
       {BadgeIcon && (

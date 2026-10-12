@@ -113,7 +113,6 @@
     "addFooterHint": "💡 選擇預設後，請在下方填寫 API Key 等欄位",
     "addClaudeProvider": "新增 Claude Code 供應商",
     "addCodexProvider": "新增 Codex 供應商",
-    "addGeminiProvider": "新增 Gemini 供應商",
     "addOpenCodeProvider": "新增 OpenCode 供應商",
     "inConfig": "已新增",
     "addProviderHint": "填寫資訊後即可在清單中快速切換供應商。",
@@ -149,16 +148,6 @@
     "sortUpdated": "排序已更新",
     "usageSaved": "用量查詢設定已儲存",
     "usageSaveFailed": "用量查詢設定儲存失敗",
-    "geminiConfig": "Gemini 設定",
-    "geminiConfigHint": "使用 .env 格式設定 Gemini",
-    "form": {
-      "gemini": {
-        "model": "模型",
-        "oauthTitle": "OAuth 驗證模式",
-        "oauthHint": "Google 官方使用 OAuth 個人驗證，無需填寫 API Key。首次使用時會自動開啟瀏覽器進行登入。",
-        "apiKeyPlaceholder": "請輸入 Gemini API Key"
-      }
-    },
     "duplicateLiveIdsLoadFailed": "讀取設定中的供應商識別碼失敗，請先修復設定後再試"
   },
   "claudeCode": {
@@ -230,7 +219,6 @@
     "providerDeleted": "供應商刪除成功",
     "switchSuccess": "切換成功！",
     "codexRestartRequired": "切換成功，請重新啟動客戶端以套用",
-    "grokBuildRestartRequired": "切換成功，請重新啟動 Grok Build 以套用",
     "claudeDesktopRestartRequired": "切換成功，重新啟動 Claude Desktop 後生效",
     "claudeDesktopProxyRestartRequired": "切換成功，請保持 CC Switch 執行，並重新啟動 Claude Desktop 後生效",
     "switchFailedTitle": "切換失敗",
@@ -505,7 +493,6 @@
       "description": "選擇在主頁面顯示的應用程式",
       "claudeDesc": "Anthropic Claude Code CLI",
       "codexDesc": "OpenAI Codex CLI",
-      "geminiDesc": "Google Gemini CLI",
       "opencodeDesc": "OpenCode CLI"
     },
     "moduleVisibility": {},
@@ -518,14 +505,8 @@
     "claudeConfigDirDescription": "覆寫 Claude 設定目錄 (settings.json)。真正自訂目錄會在目錄內存放 Claude MCP 的 .claude.json；預設 ~/.claude 目錄仍使用 Claude 預設的 ~/.claude.json。",
     "codexConfigDir": "Codex 設定目錄",
     "codexConfigDirDescription": "覆寫 Codex 設定目錄。",
-    "geminiConfigDir": "Gemini 設定目錄",
-    "geminiConfigDirDescription": "覆寫 Gemini 設定目錄 (.env)。",
-    "grokConfigDir": "Grok Build 設定目錄",
-    "grokConfigDirDescription": "覆寫 Grok Build 設定目錄 (config.toml)。",
     "browsePlaceholderClaude": "例如：/home/<您的帳號>/.claude",
     "browsePlaceholderCodex": "例如：/home/<您的帳號>/.codex",
-    "browsePlaceholderGemini": "例如：/home/<您的帳號>/.gemini",
-    "browsePlaceholderGrok": "例如：/home/<您的帳號>/.grok",
     "browseDirectory": "瀏覽目錄",
     "resetDefault": "還原預設目錄（需儲存後生效）",
     "checkForUpdates": "檢查更新",
@@ -600,19 +581,6 @@
   },
   "appSwitcher": {
     "more": "更多應用程式"
-  },
-  "grokBuild": {
-    "apiBackend": "API Backend",
-    "contextWindow": "上下文視窗",
-    "contextWindowInvalid": "上下文視窗必須是正整數",
-    "profile": "用戶端模型檔位",
-    "rawConfig": "config.toml",
-    "invalidToml": "config.toml 格式錯誤：{{error}}",
-    "defaultModelPlaceholder": "例如: grok-4.5",
-    "defaultModelHint": "Grok Build 預設請求的模型，隨時可改，無需等待軟體更新供應商範本。",
-    "advancedSectionHint": "包含上游格式、思考能力與自訂 User-Agent。使用 Chat Completions / Anthropic Messages 協定的供應商需開啟路由接管才能使用。",
-    "reasoningEffortHint": "上游支援 low/high/max 等思考深度控制時啟用。啟用後會自動啟用思考模式，並把請求中的 reasoning effort 轉成上游 Chat 參數。",
-    "maxOutputTokensHint": "預設上限 8192 容易在長回答或深度思考時被截斷（stop_reason=max_tokens）。此處設定會作為 Anthropic 的 max_tokens 覆蓋請求值。請勿超過該模型／閘道的真實輸出上限，否則可能 400。留空使用預設 8192。"
   },
   "console": {
     "providerSwitchReceived": "收到供應商切換事件：",
@@ -810,7 +778,6 @@
     "fetchModelsNotSupported": "該供應商不支援取得模型清單",
     "fetchModelsEndpointNotFound": "未找到可用的模型清單端點，請檢查 Base URL 或確認供應商是否開放該 API",
     "fetchModelsTimeout": "請求逾時，請檢查網路連線",
-    "requiredFields": "請填寫供應商名稱、API 位址、API Key 和模型",
     "modelFallback": {
       "enable": "啟用模型自動降級",
       "optInHint": "該供應商是否加入 app 級模型降級階梯。階梯本身在代理的故障轉移設定裡配置。",
@@ -1056,27 +1023,6 @@
     "reasoningSectionHint": "預設供應商已自動設定；自訂供應商會按名稱/位址自動推斷。僅當自動識別不準時才需手動覆寫。",
     "advancedSectionHint": "包含上游格式、模型映射、思考能力與自訂 User-Agent。使用 Chat Completions 協定的供應商需開啟路由接管才能使用。",
     "noCommonConfigToApply": "通用設定片段為空或沒有可寫入的內容"
-  },
-  "geminiConfig": {
-    "envFile": "環境變數 (.env)",
-    "envFileHint": "使用 .env 格式設定 Gemini 環境變數",
-    "configJson": "設定檔 (config.json)",
-    "configJsonHint": "使用 JSON 格式設定 Gemini 擴充參數（選填）",
-    "writeCommonConfig": "套用通用設定",
-    "editCommonConfig": "編輯通用設定",
-    "editCommonConfigTitle": "編輯 Gemini 通用設定片段",
-    "commonConfigHint": "該片段會在勾選「套用通用設定」時寫入 Gemini 的 .env（不允許包含 GOOGLE_GEMINI_BASE_URL、GEMINI_API_KEY）",
-    "extractFromCurrent": "從編輯內容擷取",
-    "extractNoCommonConfig": "目前編輯內容沒有可擷取的通用設定",
-    "extractFailed": "擷取失敗：{{error}}",
-    "saveFailed": "儲存失敗：{{error}}",
-    "extractedConfigInvalid": "擷取的設定格式錯誤",
-    "invalidJsonFormat": "通用設定片段格式錯誤（必須是有效的 JSON）",
-    "commonConfigInvalidKeys": "通用設定片段不能包含 GOOGLE_GEMINI_BASE_URL 或 GEMINI_API_KEY（發現：{{keys}}）",
-    "commonConfigInvalidValues": "通用設定片段的值必須是字串",
-    "noCommonConfigToApply": "通用設定片段為空或沒有可寫入的內容",
-    "configMergeFailed": "設定合併失敗：{{error}}",
-    "configReplaceFailed": "設定替換失敗：{{error}}"
   },
   "providerPreset": {
     "label": "預設供應商",

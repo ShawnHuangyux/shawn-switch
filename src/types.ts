@@ -298,8 +298,10 @@ export interface VisibleApps {
   claude: boolean;
   "claude-desktop": boolean;
   codex: boolean;
-  gemini: boolean;
-  grokbuild: boolean;
+  // Gemini CLI / Grok Build are surface-retired (trim v4 S1); kept optional only
+  // so legacy settings round-trip.
+  gemini?: boolean;
+  grokbuild?: boolean;
 }
 
 // 应用设置类型（用于设置对话框与 Tauri API）

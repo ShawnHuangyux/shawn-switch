@@ -3,16 +3,11 @@ import type { AppId } from "@/lib/api";
 import type { ProviderCategory } from "@/types";
 import type { ProviderPreset } from "@/config/claudeProviderPresets";
 import type { CodexProviderPreset } from "@/config/codexProviderPresets";
-import type { GeminiProviderPreset } from "@/config/geminiProviderPresets";
 import type { ClaudeDesktopProviderPreset } from "@/config/claudeDesktopProviderPresets";
 
 type PresetEntry = {
   id: string;
-  preset:
-    | ProviderPreset
-    | CodexProviderPreset
-    | GeminiProviderPreset
-    | ClaudeDesktopProviderPreset;
+  preset: ProviderPreset | CodexProviderPreset | ClaudeDesktopProviderPreset;
 };
 
 interface UseApiKeyLinkProps {
@@ -79,10 +74,7 @@ export function useApiKeyLink({
 
   return {
     shouldShowApiKeyLink:
-      appId === "claude" ||
-      appId === "claude-desktop" ||
-      appId === "codex" ||
-      appId === "gemini"
+      appId === "claude" || appId === "claude-desktop" || appId === "codex"
         ? shouldShowApiKeyLink
         : false,
     websiteUrl: getWebsiteUrl,

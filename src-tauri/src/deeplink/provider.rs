@@ -95,9 +95,9 @@ pub fn import_provider_from_deeplink(
     let app_type = AppType::from_str(&app_str)
         .map_err(|_| AppError::InvalidInput(format!("Invalid app type: {app_str}")))?;
 
-    // Retired apps (trim-plan 3) keep their ids for compatibility but must never
-    // be imported through a deep link or written to the database.
-    if app_type.is_retired() {
+    // Retired apps (trim-plan 3, trim v4 S1) keep their ids for compatibility but
+    // must never be imported through a deep link or written to the database.
+    if !app_type.is_managed() {
         return Err(AppError::localized(
             "app_retired",
             format!("该应用已退役，不再受 CC Switch 管理: {}", app_type.as_str()),

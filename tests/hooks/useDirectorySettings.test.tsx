@@ -48,7 +48,6 @@ const createSettings = (
   enableClaudePluginIntegration: false,
   claudeConfigDir: "/claude/custom",
   codexConfigDir: "/codex/custom",
-  grokConfigDir: "/grok/custom",
   language: "zh",
   ...overrides,
 });
@@ -68,8 +67,6 @@ describe("useDirectorySettings", () => {
     getConfigDirMock.mockImplementation(async (app: string) => {
       if (app === "claude") return "/remote/claude";
       if (app === "codex") return "/remote/codex";
-      if (app === "gemini") return "/remote/gemini";
-      if (app === "grokbuild") return "/remote/grok";
       return "/remote/other";
     });
     selectConfigDirectoryMock.mockReset();
@@ -89,8 +86,6 @@ describe("useDirectorySettings", () => {
       appConfig: "/override/app",
       claude: "/remote/claude",
       codex: "/remote/codex",
-      gemini: "/remote/gemini",
-      grokbuild: "/remote/grok",
     });
   });
 
@@ -223,14 +218,10 @@ describe("useDirectorySettings", () => {
       result.current.resetAllDirectories({
         claude: "/server/claude",
         codex: "/server/codex",
-        gemini: "/server/gemini",
-        grokbuild: "/server/grok",
       });
     });
 
     expect(result.current.resolvedDirs.claude).toBe("/server/claude");
     expect(result.current.resolvedDirs.codex).toBe("/server/codex");
-    expect(result.current.resolvedDirs.gemini).toBe("/server/gemini");
-    expect(result.current.resolvedDirs.grokbuild).toBe("/server/grok");
   });
 });

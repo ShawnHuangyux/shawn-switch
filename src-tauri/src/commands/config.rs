@@ -47,7 +47,7 @@ fn validate_common_config_snippet(app_type: &str, snippet: &str) -> Result<(), S
     }
 
     match app_type {
-        "claude" | "gemini" => {
+        "claude" => {
             serde_json::from_str::<serde_json::Value>(snippet)
                 .map_err(invalid_json_format_error)?;
         }
@@ -90,27 +90,12 @@ pub async fn get_config_status(
 
             Ok(ConfigStatus { exists, path })
         }
-        AppType::Gemini => {
-            let env_path = crate::gemini_config::get_gemini_env_path();
-            let exists = env_path.exists();
-            let path = crate::gemini_config::get_gemini_dir()
-                .to_string_lossy()
-                .to_string();
-
-            Ok(ConfigStatus { exists, path })
-        }
-        AppType::GrokBuild => {
-            let config_path = crate::grok_config::get_grok_config_path();
-            let exists = config_path.exists();
-            let path = crate::grok_config::get_grok_config_dir()
-                .to_string_lossy()
-                .to_string();
-
-            Ok(ConfigStatus { exists, path })
-        }
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
-            Err(app_retired_message(&app))
-        }
+        AppType::Gemini
+        | AppType::GrokBuild
+        | AppType::OpenCode
+        | AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi => Err(app_retired_message(&app)),
     }
 }
 
@@ -119,7 +104,8 @@ pub async fn get_claude_code_config_path() -> Result<String, String> {
     Ok(get_claude_settings_path().to_string_lossy().to_string())
 }
 
-/// Retired apps (trim-plan 3) keep their ids for compatibility but expose no config surface.
+/// Retired apps (trim-plan 3, trim v4 S1) keep their ids for compatibility but expose
+/// no config surface.
 fn app_retired_message(app: &str) -> String {
     format!("该应用已退役，不再受 CC Switch 管理: {app}")
 }
@@ -132,11 +118,12 @@ pub async fn get_config_dir(app: String) -> Result<String, String> {
             crate::claude_desktop_config::get_config_library_path().map_err(|e| e.to_string())?
         }
         AppType::Codex => codex_config::get_codex_config_dir(),
-        AppType::Gemini => crate::gemini_config::get_gemini_dir(),
-        AppType::GrokBuild => crate::grok_config::get_grok_config_dir(),
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
-            return Err(app_retired_message(&app))
-        }
+        AppType::Gemini
+        | AppType::GrokBuild
+        | AppType::OpenCode
+        | AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi => return Err(app_retired_message(&app)),
     };
 
     Ok(dir.to_string_lossy().to_string())
@@ -150,11 +137,12 @@ pub async fn open_config_folder(handle: AppHandle, app: String) -> Result<bool, 
             crate::claude_desktop_config::get_config_library_path().map_err(|e| e.to_string())?
         }
         AppType::Codex => codex_config::get_codex_config_dir(),
-        AppType::Gemini => crate::gemini_config::get_gemini_dir(),
-        AppType::GrokBuild => crate::grok_config::get_grok_config_dir(),
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
-            return Err(app_retired_message(&app))
-        }
+        AppType::Gemini
+        | AppType::GrokBuild
+        | AppType::OpenCode
+        | AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi => return Err(app_retired_message(&app)),
     };
 
     if !config_dir.exists() {
@@ -296,11 +284,17 @@ pub async fn set_common_config_snippet(
         .get_config_snippet(&app_type)
         .map_err(|e| e.to_string())?;
 
+    if !AppType::from_str(&app_type)
+        .map(|app| app.is_managed())
+        .unwrap_or(false)
+    {
+        return Err(app_retired_message(&app_type));
+    }
     validate_common_config_snippet(&app_type, &snippet)?;
 
     let value = if is_cleared { None } else { Some(snippet) };
 
-    if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
+    if matches!(app_type.as_str(), "claude" | "codex") {
         if let Some(legacy_snippet) = old_snippet
             .as_deref()
             .filter(|value| !value.trim().is_empty())
@@ -324,7 +318,7 @@ pub async fn set_common_config_snippet(
         .set_config_snippet_cleared(&app_type, is_cleared)
         .map_err(|e| e.to_string())?;
 
-    if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
+    if matches!(app_type.as_str(), "claude" | "codex") {
         let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
         crate::services::provider::ProviderService::sync_current_provider_for_app(
             state.inner(),

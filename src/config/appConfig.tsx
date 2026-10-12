@@ -1,8 +1,7 @@
 import React from "react";
 import type { AppId } from "@/lib/api/types";
 import type { VisibleApps } from "@/types";
-import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
-import { ProviderIcon } from "@/components/ProviderIcon";
+import { ClaudeIcon, CodexIcon } from "@/components/BrandIcons";
 
 export interface AppConfig {
   label: string;
@@ -11,20 +10,12 @@ export interface AppConfig {
   badgeClass: string;
 }
 
-export const APP_IDS: AppId[] = [
-  "claude",
-  "claude-desktop",
-  "codex",
-  "gemini",
-  "grokbuild",
-];
+export const APP_IDS: AppId[] = ["claude", "claude-desktop", "codex"];
 
 export const DEFAULT_VISIBLE_APPS: VisibleApps = {
   claude: true,
   "claude-desktop": true,
   codex: true,
-  gemini: true,
-  grokbuild: true,
 };
 
 export type ProxyAppId = Extract<
@@ -33,12 +24,7 @@ export type ProxyAppId = Extract<
 >;
 
 /** Apps with a complete local gateway + failover data plane. */
-export const PROXY_APP_IDS: ProxyAppId[] = [
-  "claude",
-  "codex",
-  "gemini",
-  "grokbuild",
-];
+export const PROXY_APP_IDS: ProxyAppId[] = ["claude", "codex"];
 
 export function isProxyAppId(appId: string): appId is ProxyAppId {
   return (PROXY_APP_IDS as string[]).includes(appId);
@@ -55,7 +41,7 @@ export function supportsModelFallback(
   );
 }
 
-export const APP_ICON_MAP: Record<AppId, AppConfig> = {
+export const APP_ICON_MAP: Partial<Record<AppId, AppConfig>> = {
   claude: {
     label: "Claude",
     icon: <ClaudeIcon size={14} />,
@@ -79,29 +65,6 @@ export const APP_ICON_MAP: Record<AppId, AppConfig> = {
       "bg-green-500/10 ring-1 ring-green-500/20 hover:bg-green-500/20 text-green-600 dark:text-green-400",
     badgeClass:
       "bg-green-500/10 text-green-700 dark:text-green-300 hover:bg-green-500/20 border-0 gap-1.5",
-  },
-  gemini: {
-    label: "Gemini",
-    icon: <GeminiIcon size={14} />,
-    activeClass:
-      "bg-blue-500/10 ring-1 ring-blue-500/20 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400",
-    badgeClass:
-      "bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 border-0 gap-1.5",
-  },
-  grokbuild: {
-    label: "Grok Build",
-    icon: (
-      <ProviderIcon
-        icon="grok"
-        name="Grok Build"
-        size={14}
-        showFallback={false}
-      />
-    ),
-    activeClass:
-      "bg-cyan-500/10 ring-1 ring-cyan-500/20 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300",
-    badgeClass:
-      "bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 border-0 gap-1.5",
   },
 };
 

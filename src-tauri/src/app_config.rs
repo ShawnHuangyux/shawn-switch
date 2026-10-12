@@ -480,15 +480,21 @@ impl AppType {
     }
 
     /// Applications still actively managed by CC Switch.
+    ///
+    /// Gemini CLI and Grok Build are surface-retired (trim v4 S1): they are not
+    /// `is_retired()` because the proxy layer and service-level config writers
+    /// still handle them, but no UI, command or startup surface manages them.
     pub fn active() -> impl Iterator<Item = AppType> {
-        [
-            AppType::Claude,
-            AppType::ClaudeDesktop,
-            AppType::Codex,
-            AppType::Gemini,
-            AppType::GrokBuild,
-        ]
-        .into_iter()
+        [AppType::Claude, AppType::ClaudeDesktop, AppType::Codex].into_iter()
+    }
+
+    /// Whether this app is reachable through CC Switch's user-facing surface
+    /// (commands, deep links, tray). Equivalent to membership in `active()`.
+    pub fn is_managed(&self) -> bool {
+        matches!(
+            self,
+            AppType::Claude | AppType::ClaudeDesktop | AppType::Codex
+        )
     }
 
     pub fn supports_local_proxy(&self) -> bool {

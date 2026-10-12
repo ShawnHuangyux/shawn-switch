@@ -10,53 +10,34 @@ const encodeUrlSafeBase64WithoutPadding = (value: string) =>
     .replace(/\//g, "_")
     .replace(/=+$/, "");
 
-const grokConfig = `[models]
-default = "grok-4.5"
+const codexConfig = `model_provider = "relay"
+model = "gpt-5.6"
 
-[model."grok-4.5"]
-model = "grok-4.5"
-base_url = "https://relay.example/v1"
+[model_providers.relay]
 name = "Relay"
-api_key = "secret-grok-key"
-api_backend = "responses"
-context_window = 500000
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "secret-relay-key"
 `;
 
+const encodeCodex = (config: string) =>
+  encodeBase64(JSON.stringify({ auth: {}, config }));
+
 describe("parseDeepLinkConfigPreview", () => {
-  it("previews direct Grok Build TOML and masks its API key", () => {
-    const preview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encodeBase64(grokConfig),
-      configFormat: "toml",
-    });
-
-    expect(preview?.type).toBe("grokbuild");
-    expect(preview?.tomlConfig).toContain("https://relay.example/v1");
-    expect(preview?.tomlConfig).toContain("secr************");
-    expect(preview?.tomlConfig).not.toContain("secret-grok-key");
-  });
-
-  it("previews wrapped Grok Build config JSON", () => {
-    const preview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encodeBase64(JSON.stringify({ config: grokConfig })),
-      configFormat: "json",
-    });
-
-    expect(preview?.type).toBe("grokbuild");
-    expect(preview?.tomlConfig).toContain('default = "grok-4.5"');
-    expect(preview?.tomlConfig).not.toContain("secret-grok-key");
-  });
-
-  it("previews URL-safe, unpadded, and space-normalized Grok Build TOML", () => {
-    let config = "";
+  it("previews URL-safe, unpadded, and space-normalized base64 config", () => {
+    let payload = "";
     for (let shift = 0; shift < 12; shift += 1) {
-      config = `${grokConfig}\n# ${"p".repeat(shift)}🚀`;
-      const candidate = encodeBase64(config);
+      // Trailing whitespace is valid JSON and shifts the base64 alignment so
+      // that both a "+" and "=" padding can appear in the encoded payload.
+      payload = `${JSON.stringify({
+        auth: {},
+        config: `${codexConfig}\n# ${"p".repeat(shift)}🚀`,
+      })}\n`;
+      const candidate = encodeBase64(payload);
       if (candidate.includes("+") && /=+$/.test(candidate)) break;
     }
-    const standard = encodeBase64(config);
-    const encoded = encodeUrlSafeBase64WithoutPadding(config);
+    const standard = encodeBase64(payload);
+    const encoded = encodeUrlSafeBase64WithoutPadding(payload);
     const encodedWithSpaces = standard.replace(/\+/g, " ");
     expect(standard).toContain("+");
     expect(standard).toMatch(/=+$/);
@@ -64,34 +45,28 @@ describe("parseDeepLinkConfigPreview", () => {
     expect(encoded).not.toMatch(/=$/);
     expect(encodedWithSpaces).toContain(" ");
 
-    const urlSafePreview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encoded,
-      configFormat: "toml",
-    });
-    const spaceNormalizedPreview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encodedWithSpaces,
-      configFormat: "toml",
-    });
-
-    for (const preview of [urlSafePreview, spaceNormalizedPreview]) {
-      expect(preview?.type).toBe("grokbuild");
+    for (const config of [encoded, encodedWithSpaces]) {
+      const preview = parseDeepLinkConfigPreview({
+        app: "codex",
+        config,
+        configFormat: "json",
+      });
+      expect(preview?.type).toBe("codex");
       expect(preview?.tomlConfig).toContain("https://relay.example/v1");
-      expect(preview?.tomlConfig).not.toContain("secret-grok-key");
+      expect(preview?.tomlConfig).not.toContain("secret-relay-key");
     }
   });
 
   it("masks authentication headers in nested TOML", () => {
-    const config = `${grokConfig}
-[mcp.servers.example]
+    const config = `${codexConfig}
+[mcp_servers.example]
 url = "https://mcp.example"
 headers = { Authorization = "Bearer top-secret", Cookie = "session=secret", credential = "credential-secret", auth = "auth-secret", safe_header = "visible" }
 `;
     const preview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encodeBase64(config),
-      configFormat: "toml",
+      app: "codex",
+      config: encodeCodex(config),
+      configFormat: "json",
     });
 
     expect(preview?.tomlConfig).not.toContain("Bearer top-secret");
@@ -102,20 +77,20 @@ headers = { Authorization = "Bearer top-secret", Cookie = "session=secret", cred
   });
 
   it("inherits sensitivity through nested tables and arrays of tables", () => {
-    const config = `${grokConfig}
-[model."grok-4.5".auth]
+    const config = `${codexConfig}
+[model_providers.relay.auth]
 value = "nested-auth-secret"
 short = "tiny"
 empty = ""
 nested = { value = "inline-nested-secret" }
 
-[[model."grok-4.5".credentials]]
+[[model_providers.relay.credentials]]
 value = "array-table-secret"
 `;
     const preview = parseDeepLinkConfigPreview({
-      app: "grokbuild",
-      config: encodeBase64(config),
-      configFormat: "toml",
+      app: "codex",
+      config: encodeCodex(config),
+      configFormat: "json",
     });
 
     expect(preview?.tomlConfig).not.toContain("nested-auth-secret");
@@ -142,5 +117,17 @@ value = "array-table-secret"
 
     expect(preview?.type).toBe("codex");
     expect(preview?.tomlConfig).not.toContain("secret-config-key");
+  });
+
+  it("returns no preview for surface-retired apps", () => {
+    for (const app of ["gemini", "grokbuild"] as const) {
+      expect(
+        parseDeepLinkConfigPreview({
+          app,
+          config: encodeBase64(JSON.stringify({ config: codexConfig })),
+          configFormat: "json",
+        }),
+      ).toBeNull();
+    }
   });
 });

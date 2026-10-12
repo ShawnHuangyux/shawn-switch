@@ -318,7 +318,7 @@ export function DeepLinkImportDialog() {
                     </>
                   ) : (
                     <>
-                      {/* Codex 和 Gemini 使用通用 model 字段 */}
+                      {/* Codex 使用通用 model 字段 */}
                       {request.model && (
                         <div className="grid grid-cols-3 items-center gap-4">
                           <div className="font-medium text-sm text-muted-foreground">
@@ -389,11 +389,9 @@ export function DeepLinkImportDialog() {
                             )}
 
                           {/* Codex config */}
-                          {(parsedConfig.type === "codex" ||
-                            parsedConfig.type === "grokbuild") && (
+                          {parsedConfig.type === "codex" && (
                             <div className="space-y-2">
-                              {parsedConfig.type === "codex" &&
-                                parsedConfig.auth &&
+                              {parsedConfig.auth &&
                                 Object.keys(parsedConfig.auth).length > 0 && (
                                   <div className="space-y-1.5">
                                     <div className="text-xs text-muted-foreground">
@@ -424,22 +422,6 @@ export function DeepLinkImportDialog() {
                               )}
                             </div>
                           )}
-
-                          {/* Gemini config */}
-                          {parsedConfig.type === "gemini" &&
-                            parsedConfig.env && (
-                              <div className="space-y-1.5">
-                                {Object.entries(parsedConfig.env).map(
-                                  ([key, value]) => (
-                                    <EnvRow
-                                      key={key}
-                                      envKey={key}
-                                      value={String(value)}
-                                    />
-                                  ),
-                                )}
-                              </div>
-                            )}
                         </div>
                       )}
 

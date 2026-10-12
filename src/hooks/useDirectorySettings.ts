@@ -5,16 +5,14 @@ import { homeDir, join } from "@tauri-apps/api/path";
 import { settingsApi, type AppId } from "@/lib/api";
 import type { SettingsFormState } from "./useSettingsForm";
 
-export type DirectoryAppId = Exclude<AppId, "claude-desktop">;
-type AppDirectoryKey = "claude" | "codex" | "gemini" | "grokbuild";
+export type DirectoryAppId = Extract<AppId, "claude" | "codex">;
+type AppDirectoryKey = DirectoryAppId;
 type DirectoryKey = "appConfig" | AppDirectoryKey;
 
 export interface ResolvedDirectories {
   appConfig: string;
   claude: string;
   codex: string;
-  gemini: string;
-  grokbuild: string;
 }
 
 // Single source of truth for per-app directory metadata.
@@ -24,8 +22,6 @@ const APP_DIRECTORY_META: Record<
 > = {
   claude: { key: "claude", defaultFolder: ".claude" },
   codex: { key: "codex", defaultFolder: ".codex" },
-  gemini: { key: "gemini", defaultFolder: ".gemini" },
-  grokbuild: { key: "grokbuild", defaultFolder: ".grok" },
 };
 
 const DIRECTORY_KEY_TO_SETTINGS_FIELD: Record<
@@ -34,8 +30,6 @@ const DIRECTORY_KEY_TO_SETTINGS_FIELD: Record<
 > = {
   claude: "claudeConfigDir",
   codex: "codexConfigDir",
-  gemini: "geminiConfigDir",
-  grokbuild: "grokConfigDir",
 };
 
 const sanitizeDir = (value?: string | null): string | undefined => {
@@ -117,8 +111,6 @@ export function useDirectorySettings({
     appConfig: "",
     claude: "",
     codex: "",
-    gemini: "",
-    grokbuild: "",
   });
   const [isLoading, setIsLoading] = useState(true);
 
@@ -126,8 +118,6 @@ export function useDirectorySettings({
     appConfig: "",
     claude: "",
     codex: "",
-    gemini: "",
-    grokbuild: "",
   });
   const initialAppConfigDirRef = useRef<string | undefined>(undefined);
 
@@ -142,24 +132,16 @@ export function useDirectorySettings({
           overrideRaw,
           claudeDir,
           codexDir,
-          geminiDir,
-          grokDir,
           defaultAppConfig,
           defaultClaudeDir,
           defaultCodexDir,
-          defaultGeminiDir,
-          defaultGrokDir,
         ] = await Promise.all([
           settingsApi.getAppConfigDirOverride(),
           settingsApi.getConfigDir("claude"),
           settingsApi.getConfigDir("codex"),
-          settingsApi.getConfigDir("gemini"),
-          settingsApi.getConfigDir("grokbuild"),
           computeDefaultAppConfigDir(),
           computeDefaultConfigDir("claude"),
           computeDefaultConfigDir("codex"),
-          computeDefaultConfigDir("gemini"),
-          computeDefaultConfigDir("grokbuild"),
         ]);
 
         if (!active) return;
@@ -170,8 +152,6 @@ export function useDirectorySettings({
           appConfig: defaultAppConfig ?? "",
           claude: defaultClaudeDir ?? "",
           codex: defaultCodexDir ?? "",
-          gemini: defaultGeminiDir ?? "",
-          grokbuild: defaultGrokDir ?? "",
         };
 
         setAppConfigDir(normalizedOverride);
@@ -181,8 +161,6 @@ export function useDirectorySettings({
           appConfig: normalizedOverride ?? defaultsRef.current.appConfig,
           claude: claudeDir || defaultsRef.current.claude,
           codex: codexDir || defaultsRef.current.codex,
-          gemini: geminiDir || defaultsRef.current.gemini,
-          grokbuild: grokDir || defaultsRef.current.grokbuild,
         });
       } catch (error) {
         console.error(
@@ -320,8 +298,6 @@ export function useDirectorySettings({
           initialAppConfigDirRef.current ?? defaultsRef.current.appConfig,
         claude: overrides?.claude ?? defaultsRef.current.claude,
         codex: overrides?.codex ?? defaultsRef.current.codex,
-        gemini: overrides?.gemini ?? defaultsRef.current.gemini,
-        grokbuild: overrides?.grokbuild ?? defaultsRef.current.grokbuild,
       });
     },
     [],

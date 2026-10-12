@@ -3,11 +3,7 @@ import { FAILOVER_APPS } from "@/components/settings/ProxyTabContent";
 
 describe("ProxyTabContent failover apps", () => {
   it("only exposes applications with local routing support", () => {
-    expect(FAILOVER_APPS.map(({ id }) => id)).toEqual([
-      "claude",
-      "codex",
-      "gemini",
-      "grokbuild",
-    ]);
+    // Gemini CLI / Grok Build are surface-retired (trim v4 S1).
+    expect(FAILOVER_APPS.map(({ id }) => id)).toEqual(["claude", "codex"]);
   });
 });

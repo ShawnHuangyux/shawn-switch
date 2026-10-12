@@ -12,8 +12,10 @@ interface AppVisibilitySettingsProps {
   onChange: (updates: Partial<SettingsFormState>) => void;
 }
 
+type ManagedAppId = Extract<AppId, "claude" | "claude-desktop" | "codex">;
+
 const APP_CONFIG: Array<{
-  id: AppId;
+  id: ManagedAppId;
   icon: string;
   nameKey: string;
 }> = [
@@ -24,8 +26,6 @@ const APP_CONFIG: Array<{
     nameKey: "apps.claudeDesktop",
   },
   { id: "codex", icon: "openai", nameKey: "apps.codex" },
-  { id: "gemini", icon: "gemini", nameKey: "apps.gemini" },
-  { id: "grokbuild", icon: "grok", nameKey: "apps.grokbuild" },
 ];
 
 export function AppVisibilitySettings({
@@ -36,10 +36,11 @@ export function AppVisibilitySettings({
 
   const visibleApps: VisibleApps = settings.visibleApps ?? DEFAULT_VISIBLE_APPS;
 
-  // Count how many apps are currently visible
-  const visibleCount = Object.values(visibleApps).filter(Boolean).length;
+  // Count how many managed apps are currently visible (legacy keys for retired
+  // apps may still be present in the settings object and must not count).
+  const visibleCount = APP_CONFIG.filter((app) => visibleApps[app.id]).length;
 
-  const handleToggle = (appId: AppId) => {
+  const handleToggle = (appId: ManagedAppId) => {
     const isCurrentlyVisible = visibleApps[appId];
     // Prevent disabling the last visible app
     if (isCurrentlyVisible && visibleCount <= 1) return;

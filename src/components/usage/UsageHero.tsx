@@ -140,7 +140,7 @@ function AppGlyph({
   accentClass: string;
 }) {
   if (appType && appType in APP_ICON_MAP) {
-    const base = APP_ICON_MAP[appType as AppId].icon;
+    const base = APP_ICON_MAP[appType as AppId]?.icon;
     if (isValidElement<{ size?: number }>(base)) {
       return cloneElement(base, { size: 20 });
     }

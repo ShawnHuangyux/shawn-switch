@@ -146,7 +146,7 @@ pub struct TrayAppSection {
 pub const AUTO_SUFFIX: &str = "auto";
 pub const TRAY_ID: &str = "cc-switch";
 
-pub const TRAY_SECTIONS: [TrayAppSection; 4] = [
+pub const TRAY_SECTIONS: [TrayAppSection; 2] = [
     TrayAppSection {
         app_type: AppType::Claude,
         prefix: "claude_",
@@ -160,20 +160,6 @@ pub const TRAY_SECTIONS: [TrayAppSection; 4] = [
         empty_id: "codex_empty",
         header_label: "Codex",
         log_name: "Codex",
-    },
-    TrayAppSection {
-        app_type: AppType::Gemini,
-        prefix: "gemini_",
-        empty_id: "gemini_empty",
-        header_label: "Gemini",
-        log_name: "Gemini",
-    },
-    TrayAppSection {
-        app_type: AppType::GrokBuild,
-        prefix: "grokbuild_",
-        empty_id: "grokbuild_empty",
-        header_label: "Grok Build",
-        log_name: "Grok Build",
     },
 ];
 
@@ -1093,15 +1079,17 @@ mod tests {
     }
 
     #[test]
-    fn tray_sections_include_grokbuild_provider_switching() {
-        let section = TRAY_SECTIONS
+    fn tray_sections_only_cover_managed_switch_apps() {
+        for section in TRAY_SECTIONS.iter() {
+            assert!(
+                section.app_type.is_managed(),
+                "{:?} tray section must be a managed app",
+                section.app_type
+            );
+        }
+        assert!(!TRAY_SECTIONS
             .iter()
-            .find(|section| section.app_type == AppType::GrokBuild)
-            .expect("Grok Build tray section should exist");
-
-        assert_eq!(section.prefix, "grokbuild_");
-        assert_eq!(section.empty_id, "grokbuild_empty");
-        assert_eq!(section.header_label, "Grok Build");
+            .any(|section| matches!(section.app_type, AppType::Gemini | AppType::GrokBuild)));
     }
 
     fn make_quota(tool: &str, success: bool, tiers: Vec<QuotaTier>) -> SubscriptionQuota {

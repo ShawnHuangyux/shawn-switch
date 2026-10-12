@@ -251,13 +251,10 @@ fn test_deeplink_legacy_usage_params_are_ignored() {
     let request = parse_deeplink_url(&url).expect("legacy usage params must not fail parsing");
     let provider = build_provider_from_request(&AppType::Claude, &request).unwrap();
 
+    let meta_json = serde_json::to_string(&provider.meta).unwrap();
     assert!(
-        provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.usage_script.as_ref())
-            .is_none(),
-        "usage params must not produce a usage_script"
+        !meta_json.contains("usage"),
+        "usage params must not leak into provider meta: {meta_json}"
     );
     assert_eq!(
         provider.settings_config["env"]["ANTHROPIC_AUTH_TOKEN"],

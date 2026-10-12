@@ -202,11 +202,6 @@ pub struct AppSettings {
     /// User has confirmed the local proxy first-run notice
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_confirmed: Option<bool>,
-    /// User has confirmed the usage query first-run notice
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_confirmed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_dashboard_refresh_interval_ms: Option<u32>,
     /// Whether to show the failover toggle independently on the main page
     #[serde(default)]
     pub enable_failover_toggle: bool,
@@ -341,8 +336,6 @@ impl Default for AppSettings {
             silent_startup: false,
             enable_local_proxy: false,
             proxy_confirmed: None,
-            usage_confirmed: None,
-            usage_dashboard_refresh_interval_ms: None,
             enable_failover_toggle: false,
             preserve_codex_official_auth_on_switch: true,
             unify_codex_session_history: false,

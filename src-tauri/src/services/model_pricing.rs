@@ -92,13 +92,6 @@ impl Default for ModelPricingFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelsDevSyncState {
-    pub config: ModelsDevSyncConfig,
-    pub config_path: String,
-}
-
 pub fn model_pricing_file_path() -> PathBuf {
     get_app_config_dir().join(MODEL_PRICING_FILE_NAME)
 }
@@ -314,163 +307,6 @@ pub fn sync_local_model_pricing(db: &Database) -> Result<usize, AppError> {
     Ok(upserted + deleted)
 }
 
-pub fn get_models_dev_sync_state(db: &Database) -> Result<ModelsDevSyncState, AppError> {
-    sync_local_model_pricing(db)?;
-    let _file_guard = file_lock()
-        .lock()
-        .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
-    let file = load_or_create_file_unlocked()?;
-    Ok(ModelsDevSyncState {
-        config: file.models_dev_sync,
-        config_path: model_pricing_file_path().display().to_string(),
-    })
-}
-
-pub fn save_models_dev_sync_config(
-    db: &Database,
-    config: ModelsDevSyncConfig,
-) -> Result<(), AppError> {
-    sync_local_model_pricing(db)?;
-    let _file_guard = file_lock()
-        .lock()
-        .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
-    let mut file = load_or_create_file_unlocked()?;
-    file.models_dev_sync = normalize_sync_config(config);
-    write_file_unlocked(&file)
-}
-
-/// Persist only the outcome of a models.dev sync. Keeping this separate from
-/// `save_models_dev_sync_config` prevents a slow startup fetch from restoring
-/// stale switches or model selections that the user changed in the meantime.
-pub fn record_models_dev_sync_result(
-    db: &Database,
-    synced_at: Option<i64>,
-    error: Option<String>,
-) -> Result<(), AppError> {
-    sync_local_model_pricing(db)?;
-    let _file_guard = file_lock()
-        .lock()
-        .map_err(|lock_error| AppError::Config(format!("模型定价文件锁失败: {lock_error}")))?;
-    let mut file = load_or_create_file_unlocked()?;
-    if let Some(synced_at) = synced_at {
-        file.models_dev_sync.last_sync_at = Some(synced_at);
-    }
-    file.models_dev_sync.last_sync_error = error;
-    file.models_dev_sync = normalize_sync_config(file.models_dev_sync);
-    write_file_unlocked(&file)
-}
-
-fn update_model_pricing_batch_inner(
-    db: &Database,
-    entries: Vec<ModelPricingInfo>,
-    backfill_all: bool,
-) -> Result<usize, AppError> {
-    if entries.is_empty() {
-        return Ok(0);
-    }
-    let mut normalized = BTreeMap::new();
-    for entry in entries {
-        let entry = normalize_pricing(entry)?;
-        normalized.insert(entry.model_id.clone(), entry);
-    }
-    let entries = normalized.into_values().collect::<Vec<_>>();
-    let model_ids = entries
-        .iter()
-        .map(|entry| entry.model_id.clone())
-        .collect::<Vec<_>>();
-
-    sync_local_model_pricing(db)?;
-    let changed = {
-        let _file_guard = file_lock()
-            .lock()
-            .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
-        let mut file = load_or_create_file_unlocked()?;
-        let mut file_models = file
-            .models
-            .into_iter()
-            .map(|entry| (entry.model_id.clone(), entry))
-            .collect::<BTreeMap<_, _>>();
-        let updated_ids = entries
-            .iter()
-            .map(|entry| entry.model_id.clone())
-            .collect::<BTreeSet<_>>();
-        for entry in &entries {
-            file_models.insert(entry.model_id.clone(), entry.clone());
-        }
-        file.models = file_models.into_values().collect();
-        file.deleted_model_ids
-            .retain(|model_id| !updated_ids.contains(model_id));
-
-        let mut conn = lock_conn!(db.conn);
-        let transaction = conn.transaction()?;
-        let mut changed = 0;
-        for entry in &entries {
-            changed += upsert_pricing(&transaction, entry)?;
-        }
-        write_file_unlocked(&file)?;
-        transaction.commit()?;
-        changed
-    };
-
-    if changed > 0 {
-        if backfill_all {
-            if let Err(error) = db.backfill_missing_usage_costs() {
-                log::warn!("批量更新模型定价后回填历史用量成本失败: {error}");
-            }
-        } else {
-            for model_id in model_ids {
-                if let Err(error) = db.backfill_missing_usage_costs_for_model(&model_id) {
-                    log::warn!("模型定价更新后回填历史用量成本失败 (model_id={model_id}): {error}");
-                }
-            }
-        }
-    }
-    Ok(changed)
-}
-
-pub fn update_model_pricing(db: &Database, entry: ModelPricingInfo) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, vec![entry], false)
-}
-
-pub fn update_model_pricing_batch(
-    db: &Database,
-    entries: Vec<ModelPricingInfo>,
-) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, entries, true)
-}
-
-pub fn delete_model_pricing(db: &Database, model_id: &str) -> Result<(), AppError> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        return Err(AppError::localized(
-            "usage.modelIdRequired",
-            "模型 ID 不能为空",
-            "Model ID is required",
-        ));
-    }
-
-    sync_local_model_pricing(db)?;
-    let _file_guard = file_lock()
-        .lock()
-        .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
-    let mut file = load_or_create_file_unlocked()?;
-    file.models.retain(|entry| entry.model_id != model_id);
-    if !file.deleted_model_ids.iter().any(|entry| entry == model_id) {
-        file.deleted_model_ids.push(model_id.to_string());
-        file.deleted_model_ids.sort();
-    }
-
-    let mut conn = lock_conn!(db.conn);
-    let transaction = conn.transaction()?;
-    transaction.execute(
-        "DELETE FROM model_pricing WHERE model_id = ?1",
-        params![model_id],
-    )?;
-    write_file_unlocked(&file)?;
-    transaction.commit()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,17 +340,15 @@ mod tests {
 
     #[test]
     #[serial]
-    fn creates_local_file_with_auto_sync_disabled_by_default() {
+    fn creates_empty_local_override_file_on_first_sync() {
         with_test_home(|db, path| {
-            let state = get_models_dev_sync_state(db).expect("sync state");
+            assert_eq!(sync_local_model_pricing(db).expect("first sync"), 0);
             assert!(path.exists());
-            assert!(!state.config.auto_sync_enabled);
-            assert!(state.config.include_common_models);
-            assert_eq!(state.config_path, path.display().to_string());
 
             let content = fs::read_to_string(path).expect("read pricing file");
             let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
             assert!(file.models.is_empty());
+            assert!(!file.models_dev_sync.auto_sync_enabled);
         });
     }
 
@@ -522,7 +356,7 @@ mod tests {
     #[serial]
     fn empty_override_file_does_not_roll_back_builtin_pricing_repairs() {
         with_test_home(|db, path| {
-            get_models_dev_sync_state(db).expect("create override file");
+            sync_local_model_pricing(db).expect("create override file");
             {
                 let conn = db.conn.lock().expect("lock test database");
                 assert_eq!(
@@ -559,73 +393,9 @@ mod tests {
 
     #[test]
     #[serial]
-    fn models_dev_batch_sync_overwrites_existing_manual_pricing() {
-        with_test_home(|db, path| {
-            let mut manual = sample_pricing();
-            manual.input_cost_per_million = "9".to_string();
-            manual.output_cost_per_million = "18".to_string();
-            update_model_pricing(db, manual).expect("save manual pricing");
-
-            let synced = sample_pricing();
-            update_model_pricing_batch(db, vec![synced.clone()]).expect("sync models.dev pricing");
-
-            let conn = db.conn.lock().expect("lock test database");
-            let input: String = conn
-                .query_row(
-                    "SELECT input_cost_per_million FROM model_pricing WHERE model_id = ?1",
-                    params!["custom-model"],
-                    |row| row.get(0),
-                )
-                .expect("query synced pricing");
-            drop(conn);
-            assert_eq!(input, synced.input_cost_per_million);
-
-            let content = fs::read_to_string(path).expect("read pricing file");
-            let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
-            let saved = file
-                .models
-                .iter()
-                .find(|entry| entry.model_id == "custom-model")
-                .expect("saved synced pricing");
-            assert_eq!(saved, &synced);
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn batch_update_and_delete_are_persisted_to_local_file() {
-        with_test_home(|db, path| {
-            assert_eq!(
-                update_model_pricing_batch(db, vec![sample_pricing()]).expect("batch update"),
-                1
-            );
-            let content = fs::read_to_string(path).expect("read pricing file");
-            let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
-            assert!(file
-                .models
-                .iter()
-                .any(|entry| entry.model_id == "custom-model"));
-
-            delete_model_pricing(db, "custom-model").expect("delete pricing");
-            let content = fs::read_to_string(path).expect("read updated file");
-            let file: ModelPricingFile =
-                serde_json::from_str(&content).expect("parse updated file");
-            assert!(!file
-                .models
-                .iter()
-                .any(|entry| entry.model_id == "custom-model"));
-            assert!(file
-                .deleted_model_ids
-                .iter()
-                .any(|entry| entry == "custom-model"));
-        });
-    }
-
-    #[test]
-    #[serial]
     fn reloads_manual_file_edits_and_deletion_tombstones() {
         with_test_home(|db, path| {
-            get_models_dev_sync_state(db).expect("create pricing file");
+            sync_local_model_pricing(db).expect("create pricing file");
             let content = fs::read_to_string(path).expect("read pricing file");
             let mut file: ModelPricingFile =
                 serde_json::from_str(&content).expect("parse pricing file");
@@ -675,8 +445,8 @@ mod tests {
     #[test]
     #[serial]
     fn repeated_seeded_tombstone_deletion_does_not_backfill_unrelated_usage() {
-        with_test_home(|db, _path| {
-            get_models_dev_sync_state(db).expect("create override file");
+        with_test_home(|db, path| {
+            sync_local_model_pricing(db).expect("create override file");
             {
                 let conn = db.conn.lock().expect("lock test database");
                 conn.execute(
@@ -695,7 +465,16 @@ mod tests {
                 .expect("insert zero-cost usage");
             }
 
-            delete_model_pricing(db, "claude-sonnet-5").expect("create tombstone");
+            let content = fs::read_to_string(path).expect("read pricing file");
+            let mut file: ModelPricingFile =
+                serde_json::from_str(&content).expect("parse pricing file");
+            file.deleted_model_ids.push("claude-sonnet-5".to_string());
+            fs::write(
+                path,
+                serde_json::to_vec_pretty(&file).expect("serialize tombstone"),
+            )
+            .expect("write tombstone");
+            assert_eq!(sync_local_model_pricing(db).expect("first tombstone"), 1);
             db.ensure_model_pricing_seeded()
                 .expect("reseed built-in pricing");
             assert_eq!(sync_local_model_pricing(db).expect("apply tombstone"), 1);
@@ -719,43 +498,6 @@ mod tests {
                 .expect("query pending usage cost");
             assert_eq!(deleted_count, 0);
             assert_eq!(total_cost, 0.0);
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn recording_sync_result_preserves_user_selection_and_switches() {
-        with_test_home(|db, _path| {
-            let config = ModelsDevSyncConfig {
-                auto_sync_enabled: false,
-                include_common_models: false,
-                selected_model_keys: vec!["relay/custom-model".to_string()],
-                excluded_common_model_keys: vec!["openai/gpt-5".to_string()],
-                last_sync_at: Some(123),
-                last_sync_error: Some("old error".to_string()),
-            };
-            save_models_dev_sync_config(db, config.clone()).expect("save sync config");
-
-            record_models_dev_sync_result(db, Some(456), None).expect("record success");
-            let state = get_models_dev_sync_state(db).expect("read sync state");
-            assert_eq!(state.config.auto_sync_enabled, config.auto_sync_enabled);
-            assert_eq!(
-                state.config.include_common_models,
-                config.include_common_models
-            );
-            assert_eq!(state.config.selected_model_keys, config.selected_model_keys);
-            assert_eq!(
-                state.config.excluded_common_model_keys,
-                config.excluded_common_model_keys
-            );
-            assert_eq!(state.config.last_sync_at, Some(456));
-            assert_eq!(state.config.last_sync_error, None);
-
-            record_models_dev_sync_result(db, None, Some("offline".to_string()))
-                .expect("record failure");
-            let state = get_models_dev_sync_state(db).expect("read failure state");
-            assert_eq!(state.config.last_sync_at, Some(456));
-            assert_eq!(state.config.last_sync_error.as_deref(), Some("offline"));
         });
     }
 }

@@ -84,10 +84,7 @@ export function RoutingActivationBrand({
         />
       )}
 
-      <motion.a
-        href="https://ccswitch.io"
-        target="_blank"
-        rel="noreferrer"
+      <motion.span
         className={cn(
           "relative z-10 text-xl font-semibold transition-colors duration-500",
           active
@@ -123,7 +120,7 @@ export function RoutingActivationBrand({
         }
       >
         CC Switch
-      </motion.a>
+      </motion.span>
 
       {showBurst && (
         <motion.span

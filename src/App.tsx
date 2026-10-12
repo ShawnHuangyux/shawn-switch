@@ -52,7 +52,6 @@ import { FailoverToggle } from "@/components/proxy/FailoverToggle";
 import { RoutingActivationBrand } from "@/components/proxy/RoutingActivationBrand";
 import { DeepLinkImportDialog } from "@/components/DeepLinkImportDialog";
 import { FirstRunNoticeDialog } from "@/components/FirstRunNoticeDialog";
-import { AgentsPanel } from "@/components/agents/AgentsPanel";
 import { Button } from "@/components/ui/button";
 import {
   APP_IDS,
@@ -60,7 +59,7 @@ import {
   isProxyAppId,
 } from "@/config/appConfig";
 
-type View = "providers" | "settings" | "agents";
+type View = "providers" | "settings";
 
 const DEFAULT_DRAG_BAR_HEIGHT = isWindows() || isLinux() ? 0 : 28; // px
 const HEADER_HEIGHT = 64; // px
@@ -75,7 +74,7 @@ const getInitialApp = (): AppId => {
 };
 
 const VIEW_STORAGE_KEY = "cc-switch-last-view";
-const VALID_VIEWS: View[] = ["providers", "settings", "agents"];
+const VALID_VIEWS: View[] = ["providers", "settings"];
 
 const getInitialView = (): View => {
   const saved = localStorage.getItem(VIEW_STORAGE_KEY) as View | null;
@@ -535,10 +534,6 @@ function App() {
               defaultTab={settingsDefaultTab}
             />
           );
-        case "agents":
-          return (
-            <AgentsPanel onOpenChange={() => setCurrentView("providers")} />
-          );
         default:
           return (
             <div className="px-6 flex flex-col flex-1 min-h-0 overflow-hidden">
@@ -695,7 +690,6 @@ function App() {
                 </Button>
                 <h1 className="text-lg font-semibold">
                   {currentView === "settings" && t("settings.title")}
-                  {currentView === "agents" && t("agents.title")}
                 </h1>
               </div>
             ) : (

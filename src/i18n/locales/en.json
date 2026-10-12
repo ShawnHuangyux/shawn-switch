@@ -1026,9 +1026,6 @@
   "migration": {
     "success": "Configuration migrated successfully"
   },
-  "agents": {
-    "title": "Agents"
-  },
   "health": {
     "operational": "Operational",
     "degraded": "Degraded",

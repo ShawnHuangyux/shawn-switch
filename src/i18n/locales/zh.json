@@ -1026,9 +1026,6 @@
   "migration": {
     "success": "配置迁移成功"
   },
-  "agents": {
-    "title": "智能体"
-  },
   "health": {
     "operational": "正常",
     "degraded": "降级",

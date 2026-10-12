@@ -128,9 +128,9 @@ export interface ProviderMeta {
   claudeDesktopModelRoutes?: Record<string, ClaudeDesktopModelRoute>;
   // 请求地址管理：测速后自动选择最佳端点
   endpointAutoSelect?: boolean;
-  // 供应商成本倍率
+  // 供应商成本倍率 / 计费模式来源：代理记日志时仍按此计费；
+  // 表单已不提供编辑，保存时随 meta 原样保留
   costMultiplier?: string;
-  // 供应商计费模式来源
   pricingModelSource?: string;
   // API 格式（Claude / Codex 供应商使用）
   // - "anthropic": 原生 Anthropic Messages API 格式，直接透传

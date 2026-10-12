@@ -79,10 +79,6 @@ vi.mock("@/components/providers/forms/CodexConfigEditor", () => ({
   default: () => <div data-testid="codex-config-editor" />,
 }));
 
-vi.mock("@/components/providers/forms/ProviderAdvancedConfig", () => ({
-  ProviderAdvancedConfig: () => <div data-testid="advanced-config" />,
-}));
-
 vi.mock("@/components/providers/forms/hooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/components/providers/forms/hooks")>();

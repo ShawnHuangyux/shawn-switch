@@ -513,9 +513,7 @@
       "saved": "代理设置已保存",
       "saveFailed": "保存失败：{{error}}",
       "testSuccess": "连接成功！延迟 {{latency}}ms",
-      "testFailed": "连接失败：{{error}}",
-      "defaultCostMultiplierHint": "用于成本计算的倍率，支持小数。",
-      "defaultCostMultiplierInvalid": "默认倍率格式不正确"
+      "testFailed": "连接失败：{{error}}"
     },
     "saveFailedGeneric": "保存失败，请重试",
     "codexAuthBackupRestore": "恢复 Codex 登录",
@@ -829,19 +827,6 @@
     "noResult": "未返回结果",
     "testFailed": "测速失败: {{error}}",
     "empty": "暂无端点"
-  },
-  "providerAdvanced": {
-    "pricingConfig": "计费配置",
-    "useCustomPricing": "使用单独配置",
-    "pricingConfigDesc": "为此供应商配置单独的计费参数，不启用时使用全局默认配置。",
-    "costMultiplier": "成本倍率",
-    "costMultiplierPlaceholder": "留空使用全局默认（1）",
-    "costMultiplierHint": "实际成本 = 基础成本 × 倍率，支持小数如 1.5",
-    "pricingModelSourceLabel": "计费模式",
-    "pricingModelSourceInherit": "继承全局默认",
-    "pricingModelSourceRequest": "请求模型",
-    "pricingModelSourceResponse": "返回模型",
-    "pricingModelSourceHint": "选择按请求模型还是返回模型进行定价匹配"
   },
   "codexConfig": {
     "authJson": "auth.json (JSON) *",

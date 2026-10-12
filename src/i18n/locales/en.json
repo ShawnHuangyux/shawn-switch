@@ -513,9 +513,7 @@
       "saved": "Proxy settings saved",
       "saveFailed": "Save failed: {{error}}",
       "testSuccess": "Connected! Latency {{latency}}ms",
-      "testFailed": "Connection failed: {{error}}",
-      "defaultCostMultiplierHint": "Multiplier for cost calculation, decimals supported.",
-      "defaultCostMultiplierInvalid": "Invalid multiplier format"
+      "testFailed": "Connection failed: {{error}}"
     },
     "saveFailedGeneric": "Save failed, please try again",
     "codexAuthBackupRestore": "Recover Codex login",
@@ -829,19 +827,6 @@
     "noResult": "No result returned",
     "testFailed": "Speed test failed: {{error}}",
     "empty": "No endpoints"
-  },
-  "providerAdvanced": {
-    "pricingConfig": "Pricing Config",
-    "useCustomPricing": "Use separate config",
-    "pricingConfigDesc": "Configure separate pricing parameters for this provider. Uses global defaults when disabled.",
-    "costMultiplier": "Cost Multiplier",
-    "costMultiplierPlaceholder": "Leave empty to use global default (1)",
-    "costMultiplierHint": "Actual cost = Base cost × Multiplier, supports decimals like 1.5",
-    "pricingModelSourceLabel": "Pricing Mode",
-    "pricingModelSourceInherit": "Inherit global default",
-    "pricingModelSourceRequest": "Request model",
-    "pricingModelSourceResponse": "Response model",
-    "pricingModelSourceHint": "Choose whether to match pricing by request model or response model"
   },
   "codexConfig": {
     "authJson": "auth.json (JSON) *",

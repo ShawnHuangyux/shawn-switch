@@ -27,15 +27,12 @@ import {
 } from "lucide-react";
 import { useCodexOauth } from "./hooks/useCodexOauth";
 import { copyText } from "@/lib/clipboard";
-import CodexOauthAccountQuota from "@/components/CodexOauthAccountQuota";
 import { cn } from "@/lib/utils";
 
 interface CodexOAuthSectionProps {
   className?: string;
   /** select 模式只展示账号选择和管理入口；manage 模式展示完整账号管理 */
   mode?: "manage" | "select";
-  /** 是否展示每个账号的订阅额度 */
-  showAccountQuota?: boolean;
   /** 当前选中的 ChatGPT 账号 ID */
   selectedAccountId?: string | null;
   /** 账号选择回调 */
@@ -75,7 +72,6 @@ interface CodexOAuthSectionProps {
 export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
   className,
   mode = "manage",
-  showAccountQuota = false,
   selectedAccountId,
   onAccountSelect,
   onSelectionConfirmed,
@@ -536,9 +532,6 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                     </Button>
                   </div>
                 </div>
-                {showAccountQuota && (
-                  <CodexOauthAccountQuota accountId={account.id} />
-                )}
               </div>
             ))}
           </div>

@@ -1,6 +1,5 @@
 import {
   Activity,
-  BarChart3,
   Check,
   Copy,
   Edit,
@@ -21,7 +20,6 @@ interface ProviderActionsProps {
   onEdit: () => void;
   onDuplicate?: () => void;
   onTest?: () => void;
-  onConfigureUsage?: () => void;
   onDelete: () => void;
   isAutoFailoverEnabled?: boolean;
   isInFailoverQueue?: boolean;
@@ -49,7 +47,6 @@ export function ProviderActions({
   onEdit,
   onDuplicate,
   onTest,
-  onConfigureUsage,
   onDelete,
   isAutoFailoverEnabled = false,
   isInFailoverQueue = false,
@@ -191,20 +188,6 @@ export function ProviderActions({
           ) : (
             <Activity className="h-4 w-4" />
           )}
-        </Button>
-
-        <Button
-          size="icon"
-          variant="ghost"
-          onClick={onConfigureUsage || undefined}
-          title={t("provider.configureUsage")}
-          className={cn(
-            iconButtonClass,
-            !onConfigureUsage &&
-              "opacity-40 cursor-not-allowed text-muted-foreground",
-          )}
-        >
-          <BarChart3 className="h-4 w-4" />
         </Button>
 
         <Button

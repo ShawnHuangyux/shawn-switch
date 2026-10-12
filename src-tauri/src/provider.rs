@@ -117,21 +117,14 @@ impl Provider {
             .unwrap_or(false)
     }
 
-    pub fn has_usage_script_enabled(&self) -> bool {
-        self.meta
-            .as_ref()
-            .and_then(|m| m.usage_script.as_ref())
-            .map(|s| s.enabled)
-            .unwrap_or(false)
-    }
-
-    /// Resolve `(base_url, api_key)` for usage queries (native balance /
-    /// coding-plan and the JS-script `{{apiKey}}`/`{{baseUrl}}` fallback)
-    /// from the stored provider config.
+    /// Resolve `(base_url, api_key)` from the stored provider config.
+    ///
+    /// Usage queries were removed (trim v4 S2); this stays because the provider
+    /// service still uses it to normalize credential overrides in legacy
+    /// `meta.usage_script` data and in its Codex credential tests.
     ///
     /// Each app persists credentials in a different shape, so callers must pass
-    /// the owning app type. This mirrors the frontend `getProviderCredentials`
-    /// in `UsageScriptModal.tsx`.
+    /// the owning app type.
     pub fn resolve_usage_credentials(
         &self,
         app_type: &crate::app_config::AppType,
@@ -235,7 +228,10 @@ pub struct ProviderManager {
     pub current: String,
 }
 
-/// 用量查询脚本配置
+/// 用量查询脚本配置（遗留数据）
+///
+/// 用量/额度查询已移除（trim v4 S2）。结构体保留仅为兼容老供应商 meta 中的
+/// `usage_script` 字段：provider service 仍会规整其中的凭据覆盖字段。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageScript {
     pub enabled: bool,
@@ -287,40 +283,6 @@ pub struct UsageScript {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "teamProjectId")]
     pub team_project_id: Option<String>,
-}
-
-/// 用量数据
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageData {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "planName")]
-    pub plan_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extra: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "isValid")]
-    pub is_valid: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "invalidMessage")]
-    pub invalid_message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub used: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-}
-
-/// 用量查询结果（支持多套餐）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageResult {
-    pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Vec<UsageData>>, // 支持返回多个套餐
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 /// 认证绑定来源

@@ -108,7 +108,7 @@ export function AuthCenterPanel({ authScrollTarget }: AuthCenterPanelProps) {
           </div>
         </div>
 
-        <CodexOAuthSection showAccountQuota />
+        <CodexOAuthSection />
       </section>
 
       <section

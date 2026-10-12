@@ -45,7 +45,6 @@ interface ProviderListProps {
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
   onDuplicate: (provider: Provider) => void;
-  onConfigureUsage?: (provider: Provider) => void;
   onOpenWebsite: (url: string) => void;
   onCreate?: () => void;
   isLoading?: boolean;
@@ -62,7 +61,6 @@ export function ProviderList({
   onEdit,
   onDelete,
   onDuplicate,
-  onConfigureUsage,
   onOpenWebsite,
   onCreate,
   isLoading = false,
@@ -320,7 +318,6 @@ export function ProviderList({
                 onEdit={onEdit}
                 onDelete={onDelete}
                 onDuplicate={onDuplicate}
-                onConfigureUsage={onConfigureUsage}
                 onOpenWebsite={onOpenWebsite}
                 onTest={handleTest}
                 isTesting={isChecking(provider.id)}
@@ -447,7 +444,6 @@ interface SortableProviderCardProps {
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
   onDuplicate: (provider: Provider) => void;
-  onConfigureUsage?: (provider: Provider) => void;
   onOpenWebsite: (url: string) => void;
   onTest?: (provider: Provider) => void;
   isTesting: boolean;
@@ -468,7 +464,6 @@ function SortableProviderCard({
   onEdit,
   onDelete,
   onDuplicate,
-  onConfigureUsage,
   onOpenWebsite,
   onTest,
   isTesting,
@@ -504,9 +499,6 @@ function SortableProviderCard({
         onEdit={onEdit}
         onDelete={onDelete}
         onDuplicate={onDuplicate}
-        onConfigureUsage={
-          onConfigureUsage ? (item) => onConfigureUsage(item) : () => undefined
-        }
         onOpenWebsite={onOpenWebsite}
         onTest={onTest}
         isTesting={isTesting}

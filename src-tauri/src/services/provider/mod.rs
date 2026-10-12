@@ -5,7 +5,6 @@
 mod endpoints;
 mod gemini_auth;
 mod live;
-mod usage;
 
 use indexmap::IndexMap;
 use regex::Regex;
@@ -16,7 +15,7 @@ use std::collections::HashMap;
 use crate::app_config::AppType;
 use crate::database::{validate_cost_multiplier, validate_pricing_source};
 use crate::error::AppError;
-use crate::provider::{Provider, UsageResult};
+use crate::provider::Provider;
 use crate::services::mcp::McpService;
 use crate::settings::CustomEndpoint;
 use crate::store::AppState;
@@ -52,7 +51,6 @@ pub(crate) use live::{
 
 // Internal re-exports
 use live::write_gemini_live;
-use usage::validate_usage_script;
 
 /// Codex official providers are safe to select during takeover: Codex keeps
 /// ownership of the active ChatGPT login and the proxy only forwards the
@@ -5201,44 +5199,6 @@ impl ProviderService {
         Ok(true)
     }
 
-    /// Query provider usage (re-export)
-    pub async fn query_usage(
-        state: &AppState,
-        app_type: AppType,
-        provider_id: &str,
-    ) -> Result<UsageResult, AppError> {
-        usage::query_usage(state, app_type, provider_id).await
-    }
-
-    /// Test usage script (re-export)
-    #[allow(clippy::too_many_arguments)]
-    pub async fn test_usage_script(
-        state: &AppState,
-        app_type: AppType,
-        provider_id: &str,
-        script_code: &str,
-        timeout: u64,
-        api_key: Option<&str>,
-        base_url: Option<&str>,
-        access_token: Option<&str>,
-        user_id: Option<&str>,
-        template_type: Option<&str>,
-    ) -> Result<UsageResult, AppError> {
-        usage::test_usage_script(
-            state,
-            app_type,
-            provider_id,
-            script_code,
-            timeout,
-            api_key,
-            base_url,
-            access_token,
-            user_id,
-            template_type,
-        )
-        .await
-    }
-
     pub(crate) fn write_gemini_live(provider: &Provider) -> Result<(), AppError> {
         write_gemini_live(provider)
     }
@@ -5364,16 +5324,13 @@ impl ProviderService {
             }
         }
 
-        // Validate and clean UsageScript configuration (common for all app types)
+        // Validate meta fields common to all app types
         if let Some(meta) = &provider.meta {
             if let Some(multiplier) = meta.cost_multiplier.as_deref() {
                 validate_cost_multiplier(multiplier)?;
             }
             if let Some(source) = meta.pricing_model_source.as_deref() {
                 validate_pricing_source(source)?;
-            }
-            if let Some(usage_script) = &meta.usage_script {
-                validate_usage_script(usage_script)?;
             }
         }
 

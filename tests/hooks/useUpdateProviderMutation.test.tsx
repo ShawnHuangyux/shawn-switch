@@ -3,7 +3,6 @@ import { act, renderHook } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUpdateProviderMutation } from "@/lib/query/mutations";
-import { usageKeys } from "@/lib/query/usage";
 import type { Provider } from "@/types";
 
 const apiMocks = vi.hoisted(() => ({
@@ -62,30 +61,7 @@ beforeEach(() => {
 });
 
 describe("useUpdateProviderMutation", () => {
-  it("invalidates the updated provider usage query", async () => {
-    const { wrapper, invalidateSpy } = createWrapper();
-    const provider = createProvider({ id: "provider-b" });
-    const { result } = renderHook(() => useUpdateProviderMutation("codex"), {
-      wrapper,
-    });
-
-    await act(async () => {
-      await result.current.mutateAsync({ provider });
-    });
-
-    expect(apiMocks.update).toHaveBeenCalledWith(provider, "codex", undefined);
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["providers", "codex"],
-    });
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: usageKeys.script("provider-b", "codex"),
-    });
-    expect(invalidateSpy).not.toHaveBeenCalledWith({
-      queryKey: usageKeys.all,
-    });
-  });
-
-  it("also invalidates the previous usage query when provider id changes", async () => {
+  it("invalidates the provider list after an update", async () => {
     const { wrapper, invalidateSpy } = createWrapper();
     const provider = createProvider({ id: "provider-new" });
     const { result } = renderHook(() => useUpdateProviderMutation("codex"), {
@@ -105,14 +81,7 @@ describe("useUpdateProviderMutation", () => {
       "provider-old",
     );
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: usageKeys.script("provider-new", "codex"),
-    });
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: usageKeys.script("provider-old", "codex"),
-    });
-    expect(invalidateSpy).not.toHaveBeenCalledWith({
-      queryKey: usageKeys.all,
+      queryKey: ["providers", "codex"],
     });
   });
-
 });

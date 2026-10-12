@@ -1,9 +1,7 @@
 #![allow(non_snake_case)]
 
 mod auth;
-mod balance;
 mod codex_oauth;
-mod coding_plan;
 mod config;
 mod copilot;
 mod deeplink;
@@ -19,7 +17,6 @@ mod provider;
 mod proxy;
 mod settings;
 mod stream_check;
-mod subscription;
 mod sync_support;
 mod xai_oauth;
 
@@ -27,9 +24,7 @@ mod lightweight;
 mod usage;
 
 pub use auth::*;
-pub use balance::*;
 pub use codex_oauth::*;
-pub use coding_plan::*;
 pub use config::*;
 pub use copilot::*;
 pub use deeplink::*;
@@ -45,7 +40,6 @@ pub use provider::*;
 pub use proxy::*;
 pub use settings::*;
 pub use stream_check::*;
-pub use subscription::*;
 pub use xai_oauth::*;
 
 pub use lightweight::*;

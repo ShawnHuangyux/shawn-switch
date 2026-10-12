@@ -46,39 +46,6 @@ fn pi_provider_deeplink_is_not_a_second_add_provider_entry() {
 }
 
 #[test]
-fn test_parse_grokbuild_provider() {
-    use super::provider::build_provider_from_request;
-
-    let url = "ccswitch://v1/import?resource=provider&app=grokbuild&name=Grok%20Relay&endpoint=https%3A%2F%2Fapi.example.com%2Fv1&apiKey=secret&model=grok-4.5";
-
-    let request = parse_deeplink_url(url).unwrap();
-
-    assert_eq!(request.app.as_deref(), Some("grokbuild"));
-    assert_eq!(request.name.as_deref(), Some("Grok Relay"));
-    assert_eq!(
-        request.endpoint.as_deref(),
-        Some("https://api.example.com/v1")
-    );
-    assert_eq!(request.api_key.as_deref(), Some("secret"));
-    assert_eq!(request.model.as_deref(), Some("grok-4.5"));
-
-    let provider = build_provider_from_request(&AppType::GrokBuild, &request).unwrap();
-    let config = provider.settings_config["config"].as_str().unwrap();
-    let document = config.parse::<toml::Value>().unwrap();
-    let model = &document["model"]["grok-4.5"];
-
-    assert_eq!(document["models"]["default"].as_str(), Some("grok-4.5"));
-    assert_eq!(
-        model["base_url"].as_str(),
-        Some("https://api.example.com/v1")
-    );
-    assert_eq!(model["name"].as_str(), Some("Grok Relay"));
-    assert_eq!(model["api_key"].as_str(), Some("secret"));
-    assert_eq!(model["api_backend"].as_str(), Some("responses"));
-    assert_eq!(model["context_window"].as_integer(), Some(500_000));
-}
-
-#[test]
 fn test_parse_invalid_scheme() {
     let url = "https://v1/import?resource=provider&app=claude&name=Test";
 
@@ -153,7 +120,7 @@ fn test_infer_homepage() {
 // =============================================================================
 
 #[test]
-fn test_build_gemini_provider_with_model() {
+fn test_build_gemini_provider_with_model_is_rejected_as_retired() {
     use super::provider::build_provider_from_request;
 
     let request = DeepLinkImportRequest {
@@ -182,24 +149,19 @@ fn test_build_gemini_provider_with_model() {
         enabled: None,
     };
 
-    let provider = build_provider_from_request(&AppType::Gemini, &request).unwrap();
-
-    // Verify provider basic info
-    assert_eq!(provider.name, "Test Gemini");
-    assert_eq!(
-        provider.website_url,
-        Some("https://example.com".to_string())
-    );
-
-    // Verify settings_config structure
-    let env = provider.settings_config["env"].as_object().unwrap();
-    assert_eq!(env["GEMINI_API_KEY"], "test-api-key");
-    assert_eq!(env["GOOGLE_GEMINI_BASE_URL"], "https://api.example.com");
-    assert_eq!(env["GEMINI_MODEL"], "gemini-2.0-flash");
+    let error = build_provider_from_request(&AppType::Gemini, &request)
+        .expect_err("Gemini provider construction must reject retired apps");
+    assert!(matches!(
+        error,
+        crate::error::AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
 }
 
 #[test]
-fn test_build_gemini_provider_without_model() {
+fn test_build_gemini_provider_without_model_is_rejected_as_retired() {
     use super::provider::build_provider_from_request;
 
     let request = DeepLinkImportRequest {
@@ -228,13 +190,15 @@ fn test_build_gemini_provider_without_model() {
         enabled: None,
     };
 
-    let provider = build_provider_from_request(&AppType::Gemini, &request).unwrap();
-
-    let env = provider.settings_config["env"].as_object().unwrap();
-    assert_eq!(env["GEMINI_API_KEY"], "test-api-key");
-    assert_eq!(env["GOOGLE_GEMINI_BASE_URL"], "https://api.example.com");
-    // Model should not be present
-    assert!(env.get("GEMINI_MODEL").is_none());
+    let error = build_provider_from_request(&AppType::Gemini, &request)
+        .expect_err("Gemini provider construction must reject retired apps");
+    assert!(matches!(
+        error,
+        crate::error::AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -348,35 +312,55 @@ experimental_bearer_token = "sk-rightcode"
 }
 
 #[test]
-fn test_parse_and_merge_config_grokbuild() {
-    let config_toml = r#"[models]
-default = "grok-profile"
+fn retired_provider_requests_are_rejected_at_every_entry() {
+    use super::provider::{build_provider_from_request, import_provider_from_deeplink};
+    use crate::{database::Database, error::AppError, store::AppState};
+    use std::sync::Arc;
 
-[model."grok-profile"]
-model = "grok-upstream"
-base_url = "https://grok.example/v1"
-name = "Grok Relay"
-api_key = "sk-grok"
-api_backend = "responses"
-context_window = 500000
-"#;
-    let config_json = serde_json::json!({ "config": config_toml }).to_string();
-    let request = DeepLinkImportRequest {
-        version: "v1".to_string(),
-        resource: "provider".to_string(),
-        app: Some("grokbuild".to_string()),
-        name: Some("Grok Relay".to_string()),
-        config: Some(BASE64_STANDARD.encode(config_json.as_bytes())),
-        config_format: Some("json".to_string()),
-        ..Default::default()
-    };
-
-    let merged = parse_and_merge_config(&request).expect("merge Grok Build config");
-
-    assert_eq!(merged.api_key.as_deref(), Some("sk-grok"));
-    assert_eq!(merged.endpoint.as_deref(), Some("https://grok.example/v1"));
-    assert_eq!(merged.model.as_deref(), Some("grok-upstream"));
-    assert_eq!(merged.homepage.as_deref(), Some("https://grok.example"));
+    let db = Arc::new(Database::memory().expect("memory db"));
+    let state = AppState::new(db.clone());
+    for app in [
+        AppType::Gemini,
+        AppType::GrokBuild,
+        AppType::OpenCode,
+        AppType::OpenClaw,
+        AppType::Hermes,
+        AppType::Pi,
+    ] {
+        for (config, config_url) in [
+            (None, None),
+            (Some(BASE64_STANDARD.encode("{}")), None),
+            (Some("invalid-base64!".to_string()), None),
+            (None, Some("https://example.com/config".to_string())),
+        ] {
+            let request = DeepLinkImportRequest {
+                resource: "provider".to_string(),
+                app: Some(app.as_str().to_string()),
+                config,
+                config_url,
+                ..Default::default()
+            };
+            let errors = [
+                parse_and_merge_config(&request).unwrap_err(),
+                build_provider_from_request(&app, &request).unwrap_err(),
+                import_provider_from_deeplink(&state, request).unwrap_err(),
+            ];
+            for error in errors {
+                assert!(
+                    matches!(
+                        error,
+                        AppError::Localized {
+                            key: "app_retired",
+                            ..
+                        }
+                    ),
+                    "{} must be rejected as retired: {error:?}",
+                    app.as_str()
+                );
+            }
+        }
+        assert!(db.get_all_providers(app.as_str()).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -587,7 +571,14 @@ fn test_infer_homepage_from_endpoint_without_homepage() {
 fn retired_app_deeplink_returns_app_retired_error() {
     use crate::AppError;
 
-    for app in ["opencode", "openclaw", "hermes", "pi"] {
+    for app in [
+        "gemini",
+        "grokbuild",
+        "opencode",
+        "openclaw",
+        "hermes",
+        "pi",
+    ] {
         let url = format!(
             "ccswitch://v1/import?resource=provider&app={app}&name=Test&endpoint=https%3A%2F%2Fexample.com"
         );
@@ -607,7 +598,7 @@ fn retired_app_deeplink_returns_app_retired_error() {
 /// 在用应用 deeplink 不受影响。
 #[test]
 fn active_app_deeplink_still_parses() {
-    for app in ["claude", "claude-desktop", "codex", "gemini", "grokbuild"] {
+    for app in ["claude", "claude-desktop", "codex"] {
         let url = format!(
             "ccswitch://v1/import?resource=provider&app={app}&name=Test&endpoint=https%3A%2F%2Fexample.com"
         );

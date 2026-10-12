@@ -44,7 +44,39 @@ fn sync_claude_provider_writes_live_settings() {
     manager.providers.insert("prov-1".to_string(), provider);
     manager.current = "prov-1".to_string();
 
+    // Historical current providers must not stop an active Claude sync or touch retired files.
+    for (app, directory, filename) in [
+        (AppType::Gemini, ".gemini", "settings.json"),
+        (AppType::GrokBuild, ".grok", "config.toml"),
+    ] {
+        config.ensure_app(&app);
+        let manager = config.get_manager_mut(&app).unwrap();
+        manager.current = "legacy".to_string();
+        manager.providers.insert(
+            "legacy".to_string(),
+            Provider::with_id(
+                "legacy".to_string(),
+                "Legacy".to_string(),
+                json!({"config": "invalid [ toml"}),
+                None,
+            ),
+        );
+        fs::create_dir_all(home.join(directory)).unwrap();
+        fs::write(
+            home.join(directory).join(filename),
+            "do not parse or overwrite",
+        )
+        .unwrap();
+    }
+
     ConfigService::sync_current_providers_to_live(&mut config).expect("sync live settings");
+    for (directory, filename) in [(".gemini", "settings.json"), (".grok", "config.toml")] {
+        assert_eq!(
+            fs::read_to_string(home.join(directory).join(filename)).unwrap(),
+            "do not parse or overwrite"
+        );
+        assert_eq!(fs::read_dir(home.join(directory)).unwrap().count(), 1);
+    }
 
     let settings_path = get_claude_settings_path();
     assert!(
@@ -1016,12 +1048,13 @@ fn create_backup_retains_only_latest_entries() {
 }
 
 #[test]
-fn sync_gemini_packycode_sets_security_selected_type() {
+fn sync_skips_retired_gemini_packycode_without_creating_directory() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
 
     let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Gemini);
     {
         let manager = config
             .get_manager_mut(&AppType::Gemini)
@@ -1043,35 +1076,24 @@ fn sync_gemini_packycode_sets_security_selected_type() {
         );
     }
 
+    let before = serde_json::to_value(&config).unwrap();
     ConfigService::sync_current_providers_to_live(&mut config)
-        .expect("syncing gemini live should succeed");
-
-    // security field is written to ~/.gemini/settings.json, not ~/.cc-switch/settings.json
-    let gemini_settings = home.join(".gemini").join("settings.json");
+        .expect("sync should skip retired Gemini");
+    assert_eq!(serde_json::to_value(&config).unwrap(), before);
     assert!(
-        gemini_settings.exists(),
-        "Gemini settings.json should exist at {}",
-        gemini_settings.display()
-    );
-
-    let raw = std::fs::read_to_string(&gemini_settings).expect("read gemini settings.json");
-    let value: serde_json::Value = serde_json::from_str(&raw).expect("parse gemini settings.json");
-    assert_eq!(
-        value
-            .pointer("/security/auth/selectedType")
-            .and_then(|v| v.as_str()),
-        Some("gemini-api-key"),
-        "syncing PackyCode Gemini should enforce security.auth.selectedType in Gemini settings"
+        !home.join(".gemini").exists(),
+        "sync must not create retired Gemini directory"
     );
 }
 
 #[test]
-fn sync_gemini_google_official_sets_oauth_security() {
+fn sync_preserves_retired_gemini_google_official_files() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
 
     let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Gemini);
     {
         let manager = config
             .get_manager_mut(&AppType::Gemini)
@@ -1094,26 +1116,23 @@ fn sync_gemini_google_official_sets_oauth_security() {
             .insert("google-official".to_string(), provider);
     }
 
+    let before = serde_json::to_value(&config).unwrap();
+    let directory = home.join(".gemini");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("settings.json"), "invalid { json").unwrap();
+    fs::write(directory.join(".env"), "GEMINI_MODEL=existing-model\n").unwrap();
     ConfigService::sync_current_providers_to_live(&mut config)
-        .expect("syncing google official gemini should succeed");
-
-    // security field is written to ~/.gemini/settings.json, not ~/.cc-switch/settings.json
-    let gemini_settings = home.join(".gemini").join("settings.json");
-    assert!(
-        gemini_settings.exists(),
-        "Gemini settings should exist at {}",
-        gemini_settings.display()
-    );
-    let gemini_raw = std::fs::read_to_string(&gemini_settings).expect("read gemini settings");
-    let gemini_value: serde_json::Value =
-        serde_json::from_str(&gemini_raw).expect("parse gemini settings json");
+        .expect("sync should skip retired Gemini");
+    assert_eq!(serde_json::to_value(&config).unwrap(), before);
     assert_eq!(
-        gemini_value
-            .pointer("/security/auth/selectedType")
-            .and_then(|v| v.as_str()),
-        Some("oauth-personal"),
-        "Gemini settings should record oauth-personal for Google Official"
+        fs::read_to_string(directory.join("settings.json")).unwrap(),
+        "invalid { json"
     );
+    assert_eq!(
+        fs::read_to_string(directory.join(".env")).unwrap(),
+        "GEMINI_MODEL=existing-model\n"
+    );
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
 }
 
 #[test]

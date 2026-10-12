@@ -1,8 +1,7 @@
 //! Live configuration operations
 //!
-//! Handles reading and writing live configuration files for Claude, Codex, and Gemini.
+//! Handles reading and writing live configuration files for managed Claude and Codex clients.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -20,9 +19,6 @@ use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 use crate::services::mcp::McpService;
 use crate::store::AppState;
 
-use super::gemini_auth::{
-    detect_gemini_auth_type, ensure_google_oauth_security_flag, GeminiAuthType,
-};
 use super::normalize_claude_models_in_value;
 
 /// ChatGPT Codex catalogs gpt-5.6 at a 372K context window with a ~353K
@@ -509,20 +505,8 @@ fn settings_contain_common_config(app_type: &AppType, settings: &Value, snippet:
 
             toml_item_is_subset(target_doc.as_item(), source_doc.as_item())
         }
-        AppType::Gemini => match serde_json::from_str::<Value>(trimmed) {
-            Ok(Value::Object(source_map)) => {
-                let Some(target_map) = settings.get("env").and_then(Value::as_object) else {
-                    return false;
-                };
-                source_map.iter().all(|(key, source_value)| {
-                    target_map
-                        .get(key)
-                        .is_some_and(|target_value| json_is_subset(target_value, source_value))
-                })
-            }
-            _ => false,
-        },
-        AppType::GrokBuild
+        AppType::Gemini
+        | AppType::GrokBuild
         | AppType::OpenCode
         | AppType::OpenClaw
         | AppType::Hermes
@@ -536,6 +520,9 @@ pub(crate) fn provider_uses_common_config(
     provider: &Provider,
     snippet: Option<&str>,
 ) -> bool {
+    if app_type.is_retired() {
+        return false;
+    }
     match provider
         .meta
         .as_ref()
@@ -588,16 +575,8 @@ pub(crate) fn remove_common_config_from_settings(
             }
             Ok(result)
         }
-        AppType::Gemini => {
-            let source = serde_json::from_str::<Value>(trimmed)
-                .map_err(|e| AppError::Message(format!("Invalid Gemini common config: {e}")))?;
-            let mut result = settings.clone();
-            if let Some(env) = result.get_mut("env") {
-                json_deep_remove(env, &source);
-            }
-            Ok(result)
-        }
-        AppType::GrokBuild
+        AppType::Gemini
+        | AppType::GrokBuild
         | AppType::OpenCode
         | AppType::OpenClaw
         | AppType::Hermes
@@ -646,18 +625,8 @@ fn apply_common_config_to_settings(
             }
             Ok(result)
         }
-        AppType::Gemini => {
-            let source = serde_json::from_str::<Value>(trimmed)
-                .map_err(|e| AppError::Message(format!("Invalid Gemini common config: {e}")))?;
-            let mut result = settings.clone();
-            if let Some(env) = result.get_mut("env") {
-                json_deep_merge(env, &source);
-            } else if let Some(obj) = result.as_object_mut() {
-                obj.insert("env".to_string(), source);
-            }
-            Ok(result)
-        }
-        AppType::GrokBuild
+        AppType::Gemini
+        | AppType::GrokBuild
         | AppType::OpenCode
         | AppType::OpenClaw
         | AppType::Hermes
@@ -671,6 +640,9 @@ pub(crate) fn build_effective_settings_with_common_config(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<Value, AppError> {
+    if app_type.is_retired() {
+        return Err(super::retired_app_error(app_type));
+    }
     let snippet = db.get_config_snippet(app_type.as_str())?;
     let mut effective_settings = provider.settings_config.clone();
 
@@ -907,6 +879,9 @@ pub(crate) fn strip_common_config_from_live_settings(
     provider: &Provider,
     live_settings: Value,
 ) -> Value {
+    if app_type.is_retired() {
+        return live_settings;
+    }
     let snippet = match db.get_config_snippet(app_type.as_str()) {
         Ok(snippet) => snippet,
         Err(err) => {
@@ -1017,16 +992,6 @@ fn restore_live_settings_for_provider_backfill(
         strip_injected_kimi_for_coding_context_defaults(&mut settings, provider);
         return settings;
     }
-    if matches!(app_type, AppType::GrokBuild) {
-        let mut settings = live_settings;
-        if let Err(err) = crate::grok_config::strip_grok_mcp_servers_from_settings(&mut settings) {
-            log::warn!(
-                "Failed to strip Grok Build mcp_servers while backfilling '{}': {err}",
-                provider.id
-            );
-        }
-        return settings;
-    }
     if !matches!(app_type, AppType::Codex) {
         return live_settings;
     }
@@ -1129,6 +1094,9 @@ pub(crate) fn normalize_provider_common_config_for_storage(
     app_type: &AppType,
     provider: &mut Provider,
 ) -> Result<(), AppError> {
+    if app_type.is_retired() {
+        return Err(super::retired_app_error(app_type));
+    }
     let uses_common_config = provider
         .meta
         .as_ref()
@@ -1172,10 +1140,6 @@ pub(crate) enum LiveSnapshot {
         auth: Option<Value>,
         config: Option<String>,
     },
-    Gemini {
-        env: Option<HashMap<String, String>>,
-        config: Option<Value>,
-    },
 }
 
 impl LiveSnapshot {
@@ -1206,30 +1170,6 @@ impl LiveSnapshot {
                     crate::config::write_text_file(&config_path, text)?;
                 } else if config_path.exists() {
                     delete_file(&config_path)?;
-                }
-            }
-            LiveSnapshot::Gemini { env, .. } => {
-                use crate::gemini_config::{
-                    get_gemini_env_path, get_gemini_settings_path, write_gemini_env_atomic,
-                };
-                let path = get_gemini_env_path();
-                if let Some(env_map) = env {
-                    write_gemini_env_atomic(env_map)?;
-                } else if path.exists() {
-                    delete_file(&path)?;
-                }
-
-                let settings_path = get_gemini_settings_path();
-                match self {
-                    LiveSnapshot::Gemini {
-                        config: Some(cfg), ..
-                    } => {
-                        write_json_file(&settings_path, cfg)?;
-                    }
-                    LiveSnapshot::Gemini { config: None, .. } if settings_path.exists() => {
-                        delete_file(&settings_path)?;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1284,14 +1224,12 @@ pub(crate) fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Re
                 crate::codex_config::record_codex_managed_oauth_live_auth(auth)?;
             }
         }
-        AppType::Gemini => {
-            // Delegate to write_gemini_live which handles env file writing correctly
-            write_gemini_live(provider)?;
-        }
-        AppType::GrokBuild => {
-            crate::grok_config::write_grok_provider_live(provider)?;
-        }
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
+        AppType::Gemini
+        | AppType::GrokBuild
+        | AppType::OpenCode
+        | AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi => {
             return Err(super::retired_app_error(app_type));
         }
     }
@@ -1302,6 +1240,9 @@ pub(crate) fn sync_current_provider_for_app_to_live(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<(), AppError> {
+    if app_type.is_retired() {
+        return Err(super::retired_app_error(app_type));
+    }
     let current_id = match crate::settings::get_effective_current_provider(&state.db, app_type)? {
         Some(id) => id,
         None => return Ok(()),
@@ -1324,6 +1265,9 @@ fn sync_current_provider_for_app_respecting_takeover(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<(), AppError> {
+    if app_type.is_retired() {
+        return Ok(());
+    }
     let current_id = match crate::settings::get_effective_current_provider(&state.db, app_type)? {
         Some(id) => id,
         None => return Ok(()),
@@ -1435,41 +1379,7 @@ pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
             "Claude Desktop 3P 配置不支持作为通用 live 配置导入，请使用“从 Claude 导入兼容供应商”。",
             "Claude Desktop 3P configuration cannot be imported as a generic live config. Use 'Import compatible providers from Claude' instead.",
         )),
-        AppType::Gemini => {
-            use crate::gemini_config::{
-                env_to_json, get_gemini_env_path, get_gemini_settings_path, read_gemini_env,
-            };
-
-            // Read .env file (environment variables)
-            let env_path = get_gemini_env_path();
-            if !env_path.exists() {
-                return Err(AppError::localized(
-                    "gemini.env.missing",
-                    "Gemini .env 文件不存在",
-                    "Gemini .env file not found",
-                ));
-            }
-
-            let env_map = read_gemini_env()?;
-            let env_json = env_to_json(&env_map);
-            let env_obj = env_json.get("env").cloned().unwrap_or_else(|| json!({}));
-
-            // Read settings.json file (MCP config etc.)
-            let settings_path = get_gemini_settings_path();
-            let config_obj = if settings_path.exists() {
-                read_json_file(&settings_path)?
-            } else {
-                json!({})
-            };
-
-            // Return complete structure: { "env": {...}, "config": {...} }
-            Ok(json!({
-                "env": env_obj,
-                "config": config_obj
-            }))
-        }
-        AppType::GrokBuild => crate::grok_config::read_grok_live_settings(),
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
+        AppType::Gemini | AppType::GrokBuild | AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
             Err(super::retired_app_error(&app_type))
         }
     }
@@ -1511,21 +1421,6 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
 
     let settings_config = match app_type {
         AppType::Codex => crate::codex_config::read_codex_live_settings()?,
-        AppType::GrokBuild => {
-            let mut settings = crate::grok_config::read_grok_live_settings()?;
-            let config = settings
-                .get("config")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            // 官方登录态（无自定义模型表）在这里必须报错：本函数也被启动
-            // 自动导入调用，而全项目惯例是"启动自动导入只产出 default，
-            // 从不产出官方条目"——否则删掉的官方条目每次重启都会复活。
-            // 官方态的成功导入（补官方条目并激活）只挂在手动导入的命令层
-            // （`import_default_config_internal`）。
-            crate::grok_config::validate_config_toml(config)?;
-            crate::grok_config::strip_grok_mcp_servers_from_settings(&mut settings)?;
-            settings
-        }
         AppType::Claude => {
             let settings_path = get_claude_settings_path();
             if !settings_path.exists() {
@@ -1546,43 +1441,12 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
                 "Claude Desktop 3P config cannot be imported through the generic import flow. Use 'Import compatible providers from Claude' instead.",
             ));
         }
-        AppType::Gemini => {
-            use crate::gemini_config::{
-                env_to_json, get_gemini_env_path, get_gemini_settings_path, read_gemini_env,
-            };
-
-            // Read .env file (environment variables)
-            let env_path = get_gemini_env_path();
-            if !env_path.exists() {
-                return Err(AppError::localized(
-                    "gemini.live.missing",
-                    "Gemini 配置文件不存在",
-                    "Gemini configuration file is missing",
-                ));
-            }
-
-            let env_map = read_gemini_env()?;
-            let env_json = env_to_json(&env_map);
-            let env_obj = env_json.get("env").cloned().unwrap_or_else(|| json!({}));
-
-            // Read settings.json file (MCP config etc.)
-            let settings_path = get_gemini_settings_path();
-            let config_obj = if settings_path.exists() {
-                read_json_file(&settings_path)?
-            } else {
-                json!({})
-            };
-
-            // Return complete structure: { "env": {...}, "config": {...} }
-            json!({
-                "env": env_obj,
-                "config": config_obj
-            })
-        }
-        // Retired apps (trim-plan 3) are rejected by the guard above.
-        AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {
-            return Err(super::retired_app_error(&app_type))
-        }
+        AppType::Gemini
+        | AppType::GrokBuild
+        | AppType::OpenCode
+        | AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi => return Err(super::retired_app_error(&app_type)),
     };
 
     let mut provider = Provider::with_id(
@@ -1624,20 +1488,6 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
         .set_current_provider(app_type.as_str(), &provider.id)?;
     crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
 
-    // 初次导入已有配置时随手补出官方入口，对齐其它应用"首启动 = 导入 default
-    // + 播种官方条目"的观感。grokbuild 种子晚于 `official_providers_seeded`
-    // flag 引入，存量库的主播种不会再跑，只能挂在导入动作上补。
-    // 只在导入成功时执行；live 完全不可导入（文件缺失/语法错误/残缺配置）
-    // 不会到达这里。失败只 warn。
-    if matches!(app_type, AppType::GrokBuild) {
-        if let Err(e) = state.db.ensure_official_seed_by_id(
-            crate::database::GROKBUILD_OFFICIAL_PROVIDER_ID,
-            AppType::GrokBuild,
-        ) {
-            log::warn!("Failed to ensure grokbuild-official seed after import: {e}");
-        }
-    }
-
     Ok(true) // 真正导入了
 }
 
@@ -1657,93 +1507,75 @@ pub fn should_import_default_config_on_startup(
     Ok(!state.db.has_any_provider_for_app(app_type.as_str())?)
 }
 
-/// Write Gemini live configuration with authentication handling
-pub(crate) fn write_gemini_live(provider: &Provider) -> Result<(), AppError> {
-    use crate::gemini_config::{
-        get_gemini_settings_path, json_to_env, validate_gemini_settings_strict,
-        write_gemini_env_atomic,
-    };
-
-    // One-time auth type detection to avoid repeated detection
-    let auth_type = detect_gemini_auth_type(provider);
-
-    let env_map = json_to_env(&provider.settings_config)?;
-
-    // Prepare config to write to ~/.gemini/settings.json
-    // Behavior:
-    // - config is object: use it (merge with existing to preserve mcpServers etc.)
-    // - config is null or absent: preserve existing file content
-    let settings_path = get_gemini_settings_path();
-    let mut config_to_write: Option<Value> = None;
-
-    if let Some(config_value) = provider.settings_config.get("config") {
-        if config_value.is_object() {
-            // Merge with existing settings to preserve mcpServers and other fields
-            let mut merged = if settings_path.exists() {
-                read_json_file::<Value>(&settings_path).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
-
-            // Merge provider config into existing settings
-            if let (Some(merged_obj), Some(config_obj)) =
-                (merged.as_object_mut(), config_value.as_object())
-            {
-                for (k, v) in config_obj {
-                    merged_obj.insert(k.clone(), v.clone());
-                }
-            }
-            config_to_write = Some(merged);
-        } else if !config_value.is_null() {
-            return Err(AppError::localized(
-                "gemini.validation.invalid_config",
-                "Gemini 配置格式错误: config 必须是对象或 null",
-                "Gemini config invalid: config must be an object or null",
-            ));
-        }
-        // config is null: don't modify existing settings.json (preserve mcpServers etc.)
-    }
-
-    // If no config specified or config is null, preserve existing file
-    if config_to_write.is_none() && settings_path.exists() {
-        config_to_write = Some(read_json_file(&settings_path)?);
-    }
-
-    match auth_type {
-        GeminiAuthType::GoogleOfficial => {
-            // Google Official uses OAuth, no API key validation needed.
-            // Write user's env vars as-is (e.g. GEMINI_MODEL, custom vars).
-            write_gemini_env_atomic(&env_map)?;
-        }
-        GeminiAuthType::Packycode | GeminiAuthType::Generic => {
-            // API Key mode -- require GEMINI_API_KEY
-            validate_gemini_settings_strict(&provider.settings_config)?;
-            write_gemini_env_atomic(&env_map)?;
-        }
-    }
-
-    if let Some(config_value) = config_to_write {
-        write_json_file(&settings_path, &config_value)?;
-    }
-
-    // Set security.auth.selectedType based on auth type
-    // - Google Official: OAuth mode
-    // - All others: API Key mode
-    match auth_type {
-        GeminiAuthType::GoogleOfficial => ensure_google_oauth_security_flag(provider)?,
-        GeminiAuthType::Packycode | GeminiAuthType::Generic => {
-            crate::gemini_config::write_packycode_settings()?;
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider::{AuthBinding, AuthBindingSource, ProviderMeta};
     use serde_json::json;
+
+    #[test]
+    fn retired_apps_skip_common_config_and_reject_live_preparation() {
+        let db = Database::memory().unwrap();
+        let mut provider = Provider::with_id(
+            "legacy".into(),
+            "Legacy".into(),
+            json!({"env": {"legacy": "keep"}, "config": "invalid TOML"}),
+            None,
+        );
+        provider.meta = Some(ProviderMeta {
+            common_config_enabled: Some(true),
+            ..Default::default()
+        });
+        for app in [
+            AppType::Gemini,
+            AppType::GrokBuild,
+            AppType::OpenCode,
+            AppType::OpenClaw,
+            AppType::Hermes,
+            AppType::Pi,
+        ] {
+            db.set_config_snippet(app.as_str(), Some("invalid snippet".into()))
+                .unwrap();
+            assert!(!provider_uses_common_config(
+                &app,
+                &provider,
+                Some("invalid snippet")
+            ));
+            assert_eq!(
+                apply_common_config_to_settings(&app, &provider.settings_config, "invalid snippet")
+                    .unwrap(),
+                provider.settings_config
+            );
+            assert_eq!(
+                remove_common_config_from_settings(
+                    &app,
+                    &provider.settings_config,
+                    "invalid snippet"
+                )
+                .unwrap(),
+                provider.settings_config
+            );
+            assert_eq!(
+                strip_common_config_from_live_settings(
+                    &db,
+                    &app,
+                    &provider,
+                    provider.settings_config.clone()
+                ),
+                provider.settings_config
+            );
+            assert!(matches!(
+                build_effective_settings_with_common_config(&db, &app, &provider),
+                Err(AppError::Localized {
+                    key: "app_retired",
+                    ..
+                })
+            ));
+            let mut stored = provider.clone();
+            assert!(normalize_provider_common_config_for_storage(&db, &app, &mut stored).is_err());
+            assert_eq!(stored.settings_config, provider.settings_config);
+        }
+    }
 
     #[test]
     fn kimi_for_coding_effective_settings_backfill_256k_context() {
@@ -2653,33 +2485,5 @@ base_url = "https://a.example/v1"
             config_text.contains("model = \"gpt-5.5\""),
             "non-MCP content must survive the strip"
         );
-    }
-
-    #[test]
-    fn grok_switch_backfill_strips_synced_mcp_servers() {
-        let provider = Provider::with_id(
-            "grok".to_string(),
-            "Grok".to_string(),
-            json!({
-                "config": "[models]\ndefault = \"grok-4.5\"\n\n[model.\"grok-4.5\"]\nmodel = \"grok-4.5\"\nbase_url = \"https://example.com/v1\"\nname = \"Example\"\napi_key = \"secret\"\napi_backend = \"responses\"\ncontext_window = 500000\n"
-            }),
-            None,
-        );
-        let live_settings = json!({
-            "config": "[models]\ndefault = \"grok-4.5\"\n\n[model.\"grok-4.5\"]\nmodel = \"grok-4.5\"\nbase_url = \"https://example.com/v1\"\nname = \"Example\"\napi_key = \"secret\"\napi_backend = \"responses\"\ncontext_window = 500000\n\n[mcp_servers.echo]\ncommand = \"echo\"\n"
-        });
-
-        let result = restore_live_settings_for_provider_backfill(
-            &AppType::GrokBuild,
-            &provider,
-            live_settings,
-        );
-        let config_text = result
-            .get("config")
-            .and_then(Value::as_str)
-            .expect("config text");
-
-        assert!(!config_text.contains("mcp_servers"));
-        assert!(config_text.contains("model = \"grok-4.5\""));
     }
 }

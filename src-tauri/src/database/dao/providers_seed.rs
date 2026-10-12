@@ -6,13 +6,12 @@
 //! 字段与前端预设保持一致，参见：
 //! - `src/config/claudeProviderPresets.ts`（"Claude Official"）
 //! - `src/config/codexProviderPresets.ts`（"OpenAI Official"）
-//! - `src/config/geminiProviderPresets.ts`（"Google Official"）
-//! - `src/components/providers/forms/GrokBuildProviderForm.tsx`（"Grok Official"）
 
 use crate::app_config::AppType;
 
 pub(crate) const CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID: &str = "claude-desktop-official";
 pub(crate) const CODEX_OFFICIAL_PROVIDER_ID: &str = "codex-official";
+#[cfg(test)]
 pub(crate) const GROKBUILD_OFFICIAL_PROVIDER_ID: &str = "grokbuild-official";
 
 /// 单条官方供应商种子定义。
@@ -27,7 +26,7 @@ pub(crate) struct OfficialProviderSeed {
     pub settings_config_json: &'static str,
 }
 
-/// Claude / Claude Desktop / Codex / Gemini 的官方预设。
+/// Claude / Claude Desktop / Codex 的官方预设。
 ///
 /// id 固定，便于幂等检查；name 直接用英文原名（与前端预设一致），不做 i18n。
 pub(crate) const OFFICIAL_SEEDS: &[OfficialProviderSeed] = &[
@@ -61,26 +60,6 @@ pub(crate) const OFFICIAL_SEEDS: &[OfficialProviderSeed] = &[
         // 空 auth + 空 config 让用户走 ChatGPT Plus/Pro OAuth
         settings_config_json: r#"{"auth":{},"config":""}"#,
     },
-    OfficialProviderSeed {
-        id: "gemini-official",
-        app_type: AppType::Gemini,
-        name: "Google Official",
-        website_url: "https://ai.google.dev/",
-        icon: "gemini",
-        icon_color: "#4285F4",
-        // 空 env + 空 config 让用户走 Google OAuth
-        settings_config_json: r#"{"env":{},"config":{}}"#,
-    },
-    OfficialProviderSeed {
-        id: GROKBUILD_OFFICIAL_PROVIDER_ID,
-        app_type: AppType::GrokBuild,
-        name: "Grok Official",
-        website_url: "https://x.ai/grok",
-        icon: "grok",
-        icon_color: "currentColor",
-        // 空 config = 不写自定义模型表，Grok CLI 回落到自带的 xAI OAuth 登录
-        settings_config_json: r#"{"config":""}"#,
-    },
 ];
 
 /// 判断给定的 provider id 是否属于内置官方种子。
@@ -106,15 +85,14 @@ mod tests {
     }
 
     #[test]
-    fn official_seeds_include_grokbuild() {
-        let seed = OFFICIAL_SEEDS
-            .iter()
-            .find(|seed| seed.id == GROKBUILD_OFFICIAL_PROVIDER_ID)
-            .expect("grok build official seed");
-
-        assert_eq!(seed.app_type, AppType::GrokBuild);
-        assert!(is_official_seed_id(GROKBUILD_OFFICIAL_PROVIDER_ID));
-        // 空 config = 官方登录态：切换时不注入自定义模型表
-        assert_eq!(seed.settings_config_json, r#"{"config":""}"#);
+    fn official_seeds_exclude_retired_apps() {
+        assert_eq!(OFFICIAL_SEEDS.len(), 3);
+        assert!(OFFICIAL_SEEDS.iter().all(|seed| seed.app_type.is_managed()));
+        for id in ["gemini-official", GROKBUILD_OFFICIAL_PROVIDER_ID] {
+            assert!(
+                !is_official_seed_id(id),
+                "retired seed must not return: {id}"
+            );
+        }
     }
 }

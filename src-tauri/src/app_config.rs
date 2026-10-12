@@ -462,28 +462,26 @@ impl AppType {
 
     /// Check if this app uses additive mode
     ///
-    /// - Switch mode (false): Only the current provider is written to live config (Claude, Codex, Gemini)
-    /// - Additive mode (true): Providers coexist in native config and can be enabled independently
-    ///   (OpenCode, OpenClaw, Hermes, Pi)
+    /// - Switch mode (false): Only the current provider is written to live config
+    ///   (Claude, Claude Desktop, Codex; Gemini and Grok Build before they retired)
+    /// - Additive mode (true): Providers coexist in native config and can be enabled
+    ///   independently (OpenCode, OpenClaw, Hermes, Pi)
     pub fn is_additive_mode(&self) -> bool {
-        self.is_retired()
-    }
-
-    /// Retired apps keep their enum variants, DB rows, settings fields and serde/FromStr
-    /// parsing for compatibility, but no interactive management surface remains.
-    /// The startup/runtime loops must use `active()` to avoid touching their config dirs.
-    pub fn is_retired(&self) -> bool {
         matches!(
             self,
             AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi
         )
     }
 
+    /// Retired apps keep their enum variants, DB rows, settings fields and serde/FromStr
+    /// parsing for compatibility, but CC Switch no longer reads or writes their config.
+    /// Gemini CLI and Grok Build joined in trim v5 D1.
+    /// The startup/runtime loops must use `active()` to avoid touching their config dirs.
+    pub fn is_retired(&self) -> bool {
+        !self.is_managed()
+    }
+
     /// Applications still actively managed by CC Switch.
-    ///
-    /// Gemini CLI and Grok Build are surface-retired (trim v4 S1): they are not
-    /// `is_retired()` because the proxy layer and service-level config writers
-    /// still handle them, but no UI, command or startup surface manages them.
     pub fn active() -> impl Iterator<Item = AppType> {
         [AppType::Claude, AppType::ClaudeDesktop, AppType::Codex].into_iter()
     }
@@ -498,10 +496,7 @@ impl AppType {
     }
 
     pub fn supports_local_proxy(&self) -> bool {
-        matches!(
-            self,
-            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::GrokBuild
-        )
+        matches!(self, AppType::Claude | AppType::Codex)
     }
 
     /// Return an iterator over all app types
@@ -800,8 +795,6 @@ impl MultiAppConfig {
         // 为每个应用尝试自动导入提示词
         Self::auto_import_prompt_if_exists(&mut config, AppType::Claude)?;
         Self::auto_import_prompt_if_exists(&mut config, AppType::Codex)?;
-        Self::auto_import_prompt_if_exists(&mut config, AppType::Gemini)?;
-        Self::auto_import_prompt_if_exists(&mut config, AppType::GrokBuild)?;
 
         Ok(config)
     }
@@ -831,12 +824,7 @@ impl MultiAppConfig {
 
         let mut imported = false;
         // Retired apps (trim-plan 3) are skipped: startup must not read their config dirs.
-        for app in [
-            AppType::Claude,
-            AppType::Codex,
-            AppType::Gemini,
-            AppType::GrokBuild,
-        ] {
+        for app in [AppType::Claude, AppType::Codex] {
             // 复用已有的单应用导入逻辑
             if Self::auto_import_prompt_if_exists(self, app)? {
                 imported = true;
@@ -1222,97 +1210,25 @@ mod tests {
 
     #[test]
     #[serial]
-    fn auto_imports_gemini_prompt_on_first_launch() {
-        let _home = TempHome::new();
-        write_prompt_file(AppType::Gemini, "# Gemini Prompt\n\nTest content");
-
-        let config = MultiAppConfig::load().expect("load config");
-
-        assert_eq!(config.prompts.gemini.prompts.len(), 1);
-        let prompt = config
-            .prompts
-            .gemini
-            .prompts
-            .values()
-            .next()
-            .expect("gemini prompt exists");
-        assert!(prompt.enabled, "gemini prompt should be enabled");
-        assert_eq!(prompt.content, "# Gemini Prompt\n\nTest content");
-        assert_eq!(
-            prompt.description,
-            Some("Automatically imported on first launch".to_string())
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn auto_imports_grokbuild_prompt_on_first_launch() {
-        let _home = TempHome::new();
-        write_prompt_file(AppType::GrokBuild, "# Grok Build Prompt\n\nTest content");
-
-        let config = MultiAppConfig::load().expect("load config");
-
-        assert_eq!(config.prompts.grokbuild.prompts.len(), 1);
-        let prompt = config
-            .prompts
-            .grokbuild
-            .prompts
-            .values()
-            .next()
-            .expect("grokbuild prompt exists");
-        assert!(prompt.enabled, "grokbuild prompt should be enabled");
-        assert_eq!(prompt.content, "# Grok Build Prompt\n\nTest content");
-        assert_eq!(
-            prompt.description,
-            Some("Automatically imported on first launch".to_string())
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn auto_imports_all_three_apps_prompts() {
-        let _home = TempHome::new();
+    fn auto_import_only_reads_managed_prompt_files() {
+        let home = TempHome::new();
         write_prompt_file(AppType::Claude, "# Claude prompt");
         write_prompt_file(AppType::Codex, "# Codex prompt");
-        write_prompt_file(AppType::Gemini, "# Gemini prompt");
-
+        for (dir, file) in [(".gemini", "GEMINI.md"), (".grok", "AGENTS.md")] {
+            let path = home.dir.path().join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(file), "retired prompt").unwrap();
+        }
         let config = MultiAppConfig::load().expect("load config");
-
-        // 验证所有三个应用的提示词都被导入
         assert_eq!(config.prompts.claude.prompts.len(), 1);
         assert_eq!(config.prompts.codex.prompts.len(), 1);
-        assert_eq!(config.prompts.gemini.prompts.len(), 1);
-
-        // 验证所有提示词都被启用
-        assert!(
-            config
-                .prompts
-                .claude
-                .prompts
-                .values()
-                .next()
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            config
-                .prompts
-                .codex
-                .prompts
-                .values()
-                .next()
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            config
-                .prompts
-                .gemini
-                .prompts
-                .values()
-                .next()
-                .unwrap()
-                .enabled
-        );
+        assert!(config.prompts.gemini.prompts.is_empty());
+        assert!(config.prompts.grokbuild.prompts.is_empty());
+        for (dir, file) in [(".gemini", "GEMINI.md"), (".grok", "AGENTS.md")] {
+            assert_eq!(
+                fs::read_to_string(home.dir.path().join(dir).join(file)).unwrap(),
+                "retired prompt"
+            );
+        }
     }
 }

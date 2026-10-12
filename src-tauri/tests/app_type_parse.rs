@@ -66,13 +66,14 @@ fn retired_flags_match_plan() {
     let active: Vec<String> = AppType::active().map(|a| a.as_str().to_string()).collect();
     assert_eq!(active, ["claude", "claude-desktop", "codex"]);
 
-    // Gemini CLI / Grok Build are surface-retired (trim v4 S1): not managed, but
-    // not `is_retired()` either, so the service layer keeps their switch-mode paths.
+    // Gemini CLI / Grok Build are fully retired (trim v5 D1). They were switch-mode
+    // apps, so they stay out of the additive group.
     for app in ["gemini", "grokbuild"] {
         let ty = AppType::from_str(app).unwrap();
         assert!(!ty.is_managed(), "{app} should not be managed");
-        assert!(!ty.is_retired(), "{app} keeps its service-layer paths");
+        assert!(ty.is_retired(), "{app} should be retired");
         assert!(!ty.is_additive_mode(), "{app} should remain switch mode");
+        assert!(!ty.supports_local_proxy(), "{app} has no local proxy route");
     }
     for ty in AppType::all() {
         assert_eq!(

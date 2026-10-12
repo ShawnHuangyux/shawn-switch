@@ -12,8 +12,6 @@ mod config;
 mod database;
 mod deeplink;
 mod error;
-mod gemini_config;
-mod gemini_mcp;
 mod grok_config;
 mod init_status;
 mod lightweight;
@@ -43,13 +41,10 @@ pub use config::{get_claude_mcp_path, get_claude_settings_path, read_json_file};
 pub use database::Database;
 pub use deeplink::{import_provider_from_deeplink, parse_deeplink_url, DeepLinkImportRequest};
 pub use error::AppError;
-pub use grok_config::get_grok_config_path;
 pub use mcp::{
-    import_from_claude, import_from_codex, import_from_gemini, import_from_grokbuild,
-    remove_server_from_claude, remove_server_from_codex, remove_server_from_gemini,
-    remove_server_from_grokbuild, sync_enabled_to_claude, sync_enabled_to_codex,
-    sync_enabled_to_gemini, sync_single_server_to_claude, sync_single_server_to_codex,
-    sync_single_server_to_gemini, sync_single_server_to_grokbuild,
+    import_from_claude, import_from_codex, remove_server_from_claude, remove_server_from_codex,
+    sync_enabled_to_claude, sync_enabled_to_codex, sync_single_server_to_claude,
+    sync_single_server_to_codex,
 };
 pub use prompt::Prompt;
 pub use provider::{ModelFallbackChain, ModelFallbackPolicy, Provider, ProviderMeta};
@@ -1491,7 +1486,7 @@ pub(crate) fn remove_tray_icon_before_exit(app_handle: &tauri::AppHandle) {
 ///
 /// 检查 `proxy_config.enabled` 字段，如果有任一应用的状态为 `true`，
 /// 则自动启动代理服务并接管对应应用的 Live 配置。
-const PROXY_STARTUP_APP_TYPES: [&str; 4] = ["claude", "codex", "gemini", "grokbuild"];
+const PROXY_STARTUP_APP_TYPES: [&str; 2] = ["claude", "codex"];
 
 async fn enabled_proxy_apps_on_startup(db: &database::Database) -> Vec<&'static str> {
     let mut apps = Vec::new();
@@ -1948,7 +1943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_restore_includes_enabled_grokbuild_route() {
+    async fn startup_restore_skips_retired_grokbuild_route() {
         let db = Database::memory().expect("initialize database");
         let mut config = db
             .get_proxy_config_for_app("grokbuild")
@@ -1961,6 +1956,6 @@ mod tests {
 
         let apps = enabled_proxy_apps_on_startup(&db).await;
 
-        assert_eq!(apps, vec!["grokbuild"]);
+        assert!(apps.is_empty());
     }
 }

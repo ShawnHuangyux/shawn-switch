@@ -3,9 +3,8 @@ use std::fs;
 use serde_json::json;
 
 use cc_switch_lib::{
-    get_claude_mcp_path, get_claude_settings_path, get_grok_config_path,
-    import_default_config_test_hook, AppError, AppType, McpApps, McpServer, McpService,
-    MultiAppConfig, ProviderService,
+    get_claude_mcp_path, get_claude_settings_path, import_default_config_test_hook, AppError,
+    AppType, McpApps, McpServer, McpService, MultiAppConfig, ProviderService,
 };
 
 #[path = "support.rs"]
@@ -68,182 +67,38 @@ fn import_default_config_claude_persists_provider() {
 }
 
 #[test]
-fn import_default_config_grokbuild_seeds_official_alongside_default() {
+fn retired_provider_import_skips_custom_official_and_invalid_live_files() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
-    reset_test_fs();
-    let _home = ensure_test_home();
+    for (app, relative, fixtures) in [
+        (AppType::GrokBuild, ".grok/config.toml", vec![
+            "[models]\ndefault = \"grok-4.5\"\n[model.\"grok-4.5\"]\nmodel = \"grok-4.5\"\nbase_url = \"https://example.com/v1\"\napi_key = \"test-key\"\n",
+            "", "[models]\ndefault = \"grok-4.5\"\n", "invalid [ toml",
+        ]),
+        (AppType::Gemini, ".gemini/settings.json", vec![
+            r#"{"mcpServers":{"legacy":{"command":"legacy-command"}}}"#,
+            "{}", "invalid { json",
+        ]),
+    ] {
+        for contents in fixtures {
+            reset_test_fs();
+            let path = ensure_test_home().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            let state = create_test_state().expect("create test state");
 
-    let config_path = get_grok_config_path();
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).expect("create grok config dir");
+            assert!(!ProviderService::should_import_default_config_on_startup(&state, &app)
+                .expect("retired app should be skipped at startup"));
+            assert!(!ProviderService::import_default_config(&state, app.clone())
+                .expect("startup import should skip retired config without parsing it"));
+            assert!(!import_default_config_test_hook(&state, app.clone())
+                .expect("internal import hook should skip retired config"));
+            assert!(state.db.get_all_providers(app.as_str()).unwrap().is_empty(),
+                "retired import must not seed default or official providers");
+            assert_eq!(state.db.get_current_provider(app.as_str()).unwrap(), None);
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
     }
-    fs::write(
-        &config_path,
-        r#"[models]
-default = "grok-4.5"
-
-[model."grok-4.5"]
-model = "grok-4.5"
-base_url = "https://example.com/v1"
-name = "Example"
-api_key = "secret"
-api_backend = "responses"
-context_window = 500000
-"#,
-    )
-    .expect("seed grok config.toml");
-
-    let mut config = MultiAppConfig::default();
-    config.ensure_app(&AppType::GrokBuild);
-    let state = create_test_state_with_config(&config).expect("create test state");
-
-    import_default_config_test_hook(&state, AppType::GrokBuild)
-        .expect("import default config succeeds");
-
-    let providers = state
-        .db
-        .get_all_providers(AppType::GrokBuild.as_str())
-        .expect("get all providers");
-    assert!(
-        providers.get("default").is_some(),
-        "live imported as default"
-    );
-
-    // 初次导入已有配置时应同时补出官方入口（其它应用靠首启动主播种，
-    // grokbuild 种子晚于该 flag，挂在导入动作上）
-    let official = providers
-        .get("grokbuild-official")
-        .expect("official seed ensured alongside import");
-    assert_eq!(official.category.as_deref(), Some("official"));
-
-    // 激活的仍是导入的原配置，官方入口只是备选
-    let current_id = state
-        .db
-        .get_current_provider(AppType::GrokBuild.as_str())
-        .expect("get current provider");
-    assert_eq!(current_id.as_deref(), Some("default"));
-}
-
-#[test]
-fn import_default_config_grokbuild_official_live_imports_official_as_current() {
-    let _guard = test_mutex().lock().expect("acquire test mutex");
-    reset_test_fs();
-    let _home = ensure_test_home();
-
-    // 官方登录态的 live：无自定义模型表（允许 MCP 等其它内容）。
-    // 导入的正确结果 = Grok Official 成为当前供应商，而非报错。
-    let config_path = get_grok_config_path();
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).expect("create grok config dir");
-    }
-    fs::write(&config_path, "[mcp_servers.echo]\ncommand = \"echo\"\n")
-        .expect("seed official-mode grok config.toml");
-
-    let mut config = MultiAppConfig::default();
-    config.ensure_app(&AppType::GrokBuild);
-    let state = create_test_state_with_config(&config).expect("create test state");
-
-    let imported = import_default_config_test_hook(&state, AppType::GrokBuild)
-        .expect("official-mode live imports as the official provider");
-    assert!(imported, "official-mode import should report success");
-
-    let providers = state
-        .db
-        .get_all_providers(AppType::GrokBuild.as_str())
-        .expect("get all providers");
-    let official = providers
-        .get("grokbuild-official")
-        .expect("official entry ensured by import");
-    assert_eq!(official.category.as_deref(), Some("official"));
-    assert!(
-        providers.get("default").is_none(),
-        "official-mode live must not be imported as a custom default"
-    );
-
-    let current_id = state
-        .db
-        .get_current_provider(AppType::GrokBuild.as_str())
-        .expect("get current provider");
-    assert_eq!(
-        current_id.as_deref(),
-        Some("grokbuild-official"),
-        "official entry should become current to mirror the live state"
-    );
-}
-
-#[test]
-fn startup_import_grokbuild_official_live_does_not_resurrect_official() {
-    let _guard = test_mutex().lock().expect("acquire test mutex");
-    reset_test_fs();
-    let _home = ensure_test_home();
-
-    // 启动自动导入走 service 层（lib.rs 启动循环直接调用它）：官方态 live
-    // 必须报错且不产出任何条目——全项目惯例是启动自动导入只产出 default、
-    // 从不产出官方条目，否则删掉的官方条目每次重启都会复活。
-    // 官方态的成功导入只挂在手动导入的命令层。
-    let config_path = get_grok_config_path();
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).expect("create grok config dir");
-    }
-    fs::write(&config_path, "").expect("seed empty official-mode grok config.toml");
-
-    let mut config = MultiAppConfig::default();
-    config.ensure_app(&AppType::GrokBuild);
-    let state = create_test_state_with_config(&config).expect("create test state");
-
-    ProviderService::import_default_config(&state, AppType::GrokBuild)
-        .expect_err("startup auto-import must not import official-mode live");
-
-    let providers = state
-        .db
-        .get_all_providers(AppType::GrokBuild.as_str())
-        .expect("get all providers");
-    assert!(
-        providers.is_empty(),
-        "startup auto-import must not create any provider from official-mode live"
-    );
-}
-
-#[test]
-fn import_default_config_grokbuild_broken_custom_live_still_errors() {
-    let _guard = test_mutex().lock().expect("acquire test mutex");
-    reset_test_fs();
-    let _home = ensure_test_home();
-
-    // 有自定义痕迹但残缺（[models] 存在、缺 [model.*]）：必须报真实错误，
-    // 不能被误判成官方态静默吞掉；官方入口仍由命令层前置 ensure 补出。
-    let config_path = get_grok_config_path();
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).expect("create grok config dir");
-    }
-    fs::write(&config_path, "[models]\ndefault = \"grok-4.5\"\n")
-        .expect("seed broken custom grok config.toml");
-
-    let mut config = MultiAppConfig::default();
-    config.ensure_app(&AppType::GrokBuild);
-    let state = create_test_state_with_config(&config).expect("create test state");
-
-    import_default_config_test_hook(&state, AppType::GrokBuild)
-        .expect_err("broken custom config should surface a validation error");
-
-    let providers = state
-        .db
-        .get_all_providers(AppType::GrokBuild.as_str())
-        .expect("get all providers");
-    assert!(
-        providers.get("grokbuild-official").is_some(),
-        "official entry still appears via the pre-import ensure"
-    );
-    assert!(providers.get("default").is_none(), "nothing was imported");
-    let current_id = state
-        .db
-        .get_current_provider(AppType::GrokBuild.as_str())
-        .expect("get current provider");
-    assert_ne!(
-        current_id.as_deref(),
-        Some("grokbuild-official"),
-        "failed import must not silently activate the official entry"
-    );
 }
 
 #[test]
@@ -562,42 +417,61 @@ command = "echo"
 }
 
 #[test]
-fn import_mcp_from_gemini_sse_url_only_is_valid() {
+fn mcp_import_and_sync_ignore_retired_live_directories() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
-    reset_test_fs();
-    let home = ensure_test_home();
-
-    // Gemini MCP 位于 ~/.gemini/settings.json
-    let gemini_dir = home.join(".gemini");
-    fs::create_dir_all(&gemini_dir).expect("create gemini dir");
-    let settings_path = gemini_dir.join("settings.json");
-
-    // Gemini SSE：只包含 url（Gemini 不使用 type 字段）
-    let gemini_settings = json!({
-        "mcpServers": {
-            "sse-server": {
-                "url": "https://example.com/sse"
-            }
+    // Valid legacy servers must not be imported; malformed configs must not be parsed.
+    for (gemini, grok) in [
+        (
+            r#"{"mcpServers":{"legacy-gemini":{"url":"https://example.com/sse"}}}"#,
+            "[mcp_servers.legacy-grok]\ncommand = \"legacy-command\"\n",
+        ),
+        ("invalid { json", "invalid [ toml"),
+    ] {
+        reset_test_fs();
+        let home = ensure_test_home();
+        for (relative, contents) in [
+            (".gemini/settings.json", gemini),
+            (".grok/config.toml", grok),
+        ] {
+            let path = home.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
         }
-    });
-    fs::write(
-        &settings_path,
-        serde_json::to_string_pretty(&gemini_settings).expect("serialize gemini settings"),
-    )
-    .expect("seed ~/.gemini/settings.json");
+        let state = create_test_state().expect("create test state");
+        assert_eq!(
+            McpService::import_from_all_apps(&state).expect("import active apps only"),
+            0
+        );
+        assert!(state.db.get_all_mcp_servers().unwrap().is_empty());
+        let legacy: McpServer = serde_json::from_value(json!({
+            "id": "legacy", "name": "Legacy", "server": {"command": "legacy-command"},
+            "apps": {"claude": false, "codex": false, "gemini": true, "grokbuild": true}
+        }))
+        .unwrap();
+        state.db.save_mcp_server(&legacy).unwrap();
+        McpService::sync_all_enabled(&state).expect("sync active apps only");
+        for app in [AppType::Gemini, AppType::GrokBuild] {
+            McpService::sync_enabled_for_app(&state, &app).expect("retired projection is a no-op");
+        }
+        for (relative, contents) in [
+            (".gemini/settings.json", gemini),
+            (".grok/config.toml", grok),
+        ] {
+            let path = home.join(relative);
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+    }
 
-    let state = support::create_test_state().expect("create test state");
-    let changed = McpService::import_from_gemini(&state).expect("import from gemini");
-    assert!(changed > 0, "should import at least 1 server");
-
-    let servers = state.db.get_all_mcp_servers().expect("get all mcp servers");
-    let entry = servers.get("sse-server").expect("sse-server exists");
-    assert!(entry.apps.gemini, "imported server should enable Gemini");
-    assert_eq!(
-        entry.server.get("type").and_then(|v| v.as_str()),
-        Some("sse"),
-        "Gemini url-only server should be normalized to type=sse in unified structure"
-    );
+    reset_test_fs();
+    let state = create_test_state().unwrap();
+    McpService::import_from_all_apps(&state).unwrap();
+    McpService::sync_all_enabled(&state).unwrap();
+    for app in [AppType::Gemini, AppType::GrokBuild] {
+        McpService::sync_enabled_for_app(&state, &app).unwrap();
+    }
+    assert!(!ensure_test_home().join(".gemini").exists());
+    assert!(!ensure_test_home().join(".grok").exists());
 }
 
 #[test]

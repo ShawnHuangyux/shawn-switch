@@ -1946,12 +1946,13 @@ fn legacy_common_config_migration_flag_roundtrip() {
 }
 
 #[test]
-fn switch_packycode_gemini_updates_security_selected_type() {
+fn switch_packycode_gemini_is_rejected() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
 
     let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Gemini);
     {
         let manager = config
             .get_manager_mut(&AppType::Gemini)
@@ -1975,36 +1976,47 @@ fn switch_packycode_gemini_updates_security_selected_type() {
 
     let state = create_test_state_with_config(&config).expect("create test state");
 
-    ProviderService::switch(&state, AppType::Gemini, "packy-gemini")
-        .expect("switching to PackyCode Gemini should succeed");
-
-    // Gemini security settings are written to ~/.gemini/settings.json, not ~/.cc-switch/settings.json
-    let settings_path = home.join(".gemini").join("settings.json");
+    let before = state
+        .db
+        .get_provider_by_id("packy-gemini", "gemini")
+        .unwrap()
+        .unwrap();
+    let err = ProviderService::switch(&state, AppType::Gemini, "packy-gemini")
+        .expect_err("retired Gemini switch must be rejected regardless of provider metadata");
+    assert!(matches!(
+        err,
+        AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
     assert!(
-        settings_path.exists(),
-        "Gemini settings.json should exist at {}",
-        settings_path.display()
+        !home.join(".gemini").exists(),
+        "rejected switch must not create live files"
     );
-    let raw = std::fs::read_to_string(&settings_path).expect("read gemini settings.json");
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).expect("parse gemini settings.json after switch");
-
     assert_eq!(
-        value
-            .pointer("/security/auth/selectedType")
-            .and_then(|v| v.as_str()),
-        Some("gemini-api-key"),
-        "PackyCode Gemini should set security.auth.selectedType"
+        state.db.get_current_provider("gemini").unwrap().as_deref(),
+        Some("packy-gemini")
+    );
+    let after = state
+        .db
+        .get_provider_by_id("packy-gemini", "gemini")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
     );
 }
 
 #[test]
-fn packycode_partner_meta_triggers_security_flag_even_without_keywords() {
+fn switch_gemini_partner_meta_is_rejected() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
 
     let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Gemini);
     {
         let manager = config
             .get_manager_mut(&AppType::Gemini)
@@ -2030,36 +2042,47 @@ fn packycode_partner_meta_triggers_security_flag_even_without_keywords() {
 
     let state = create_test_state_with_config(&config).expect("create test state");
 
-    ProviderService::switch(&state, AppType::Gemini, "packy-meta")
-        .expect("switching to partner meta provider should succeed");
-
-    // Gemini security settings are written to ~/.gemini/settings.json, not ~/.cc-switch/settings.json
-    let settings_path = home.join(".gemini").join("settings.json");
+    let before = state
+        .db
+        .get_provider_by_id("packy-meta", "gemini")
+        .unwrap()
+        .unwrap();
+    let err = ProviderService::switch(&state, AppType::Gemini, "packy-meta")
+        .expect_err("retired Gemini switch must be rejected regardless of provider metadata");
+    assert!(matches!(
+        err,
+        AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
     assert!(
-        settings_path.exists(),
-        "Gemini settings.json should exist at {}",
-        settings_path.display()
+        !home.join(".gemini").exists(),
+        "rejected switch must not create live files"
     );
-    let raw = std::fs::read_to_string(&settings_path).expect("read gemini settings.json");
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).expect("parse gemini settings.json after switch");
-
     assert_eq!(
-        value
-            .pointer("/security/auth/selectedType")
-            .and_then(|v| v.as_str()),
-        Some("gemini-api-key"),
-        "Partner meta should set security.auth.selectedType even without packy keywords"
+        state.db.get_current_provider("gemini").unwrap().as_deref(),
+        Some("packy-meta")
+    );
+    let after = state
+        .db
+        .get_provider_by_id("packy-meta", "gemini")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
     );
 }
 
 #[test]
-fn switch_google_official_gemini_preserves_env_vars() {
+fn switch_google_official_gemini_is_rejected() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
 
     let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Gemini);
     {
         let manager = config
             .get_manager_mut(&AppType::Gemini)
@@ -2086,33 +2109,36 @@ fn switch_google_official_gemini_preserves_env_vars() {
 
     let state = create_test_state_with_config(&config).expect("create test state");
 
-    ProviderService::switch(&state, AppType::Gemini, "google-official")
-        .expect("switching to Google official Gemini should succeed");
-
-    // Verify env vars are preserved in ~/.gemini/.env
-    let env_path = home.join(".gemini").join(".env");
+    let before = state
+        .db
+        .get_provider_by_id("google-official", "gemini")
+        .unwrap()
+        .unwrap();
+    let err = ProviderService::switch(&state, AppType::Gemini, "google-official")
+        .expect_err("retired Gemini switch must be rejected regardless of provider metadata");
+    assert!(matches!(
+        err,
+        AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
     assert!(
-        env_path.exists(),
-        "Gemini .env should exist at {}",
-        env_path.display()
+        !home.join(".gemini").exists(),
+        "rejected switch must not create live files"
     );
-    let env_content = std::fs::read_to_string(&env_path).expect("read gemini .env");
-    assert!(
-        env_content.contains("GEMINI_MODEL=gemini-2.5-pro"),
-        "GEMINI_MODEL should be preserved in .env, got: {env_content}"
-    );
-
-    // Verify OAuth security flag is still set correctly
-    let gemini_settings = home.join(".gemini").join("settings.json");
-    let gemini_raw = std::fs::read_to_string(&gemini_settings).expect("read gemini settings");
-    let gemini_value: serde_json::Value =
-        serde_json::from_str(&gemini_raw).expect("parse gemini settings");
     assert_eq!(
-        gemini_value
-            .pointer("/security/auth/selectedType")
-            .and_then(|v| v.as_str()),
-        Some("oauth-personal"),
-        "OAuth security flag should still be set"
+        state.db.get_current_provider("gemini").unwrap().as_deref(),
+        Some("google-official")
+    );
+    let after = state
+        .db
+        .get_provider_by_id("google-official", "gemini")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
     );
 }
 

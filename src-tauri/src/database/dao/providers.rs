@@ -685,7 +685,7 @@ impl Database {
         Ok(max.map(|v| (v + 1) as usize).unwrap_or(0))
     }
 
-    /// 启动时调用：补齐缺失的官方预设供应商（Claude / Codex / Gemini）。
+    /// 启动时调用：补齐缺失的官方预设供应商（Claude / Claude Desktop / Codex）。
     ///
     /// 使用 settings flag `official_providers_seeded` 保证每个数据库只执行一次：
     /// - 全新用户：seed 三条官方预设
@@ -891,23 +891,30 @@ mod ensure_official_seed_tests {
     }
 
     #[test]
-    fn ensure_recreates_grokbuild_official_seed_after_deletion() {
+    fn retired_official_seeds_are_not_created_or_restored() {
         let db = Database::memory().expect("memory db");
         db.init_default_official_providers().expect("seed");
-        db.delete_provider(AppType::GrokBuild.as_str(), GROKBUILD_OFFICIAL_PROVIDER_ID)
-            .expect("delete Grok Build official");
-
-        let inserted = db
-            .ensure_official_seed_by_id(GROKBUILD_OFFICIAL_PROVIDER_ID, AppType::GrokBuild)
-            .expect("ensure Grok Build official");
-        assert!(inserted);
-        let provider = db
-            .get_provider_by_id(GROKBUILD_OFFICIAL_PROVIDER_ID, AppType::GrokBuild.as_str())
-            .expect("query")
-            .expect("Grok Build official restored");
-        assert_eq!(provider.category.as_deref(), Some("official"));
-        // 空 config：切换时不注入自定义模型表，Grok CLI 回落到自带 OAuth 登录
-        assert_eq!(provider.settings_config["config"], serde_json::json!(""));
+        for (id, app) in [
+            ("gemini-official", AppType::Gemini),
+            (GROKBUILD_OFFICIAL_PROVIDER_ID, AppType::GrokBuild),
+        ] {
+            assert!(db.get_all_providers(app.as_str()).unwrap().is_empty());
+            assert!(db.ensure_official_seed_by_id(id, app.clone()).is_err());
+            // Simulate a historical row, then deletion: neither startup nor
+            // on-demand repair may resurrect a retired official provider.
+            let historical = crate::provider::Provider::with_id(
+                id.to_string(),
+                "Historical official".to_string(),
+                serde_json::json!({}),
+                None,
+            );
+            db.save_provider(app.as_str(), &historical).unwrap();
+            assert!(db.ensure_official_seed_by_id(id, app.clone()).is_err());
+            db.delete_provider(app.as_str(), id).unwrap();
+            db.init_default_official_providers().unwrap();
+            assert!(db.ensure_official_seed_by_id(id, app.clone()).is_err());
+            assert!(db.get_all_providers(app.as_str()).unwrap().is_empty());
+        }
     }
 
     #[test]

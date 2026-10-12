@@ -180,6 +180,8 @@ impl RequestContext {
     ///
     /// Gemini API 的模型名称在 URI 中，格式如：
     /// `/v1beta/models/gemini-pro:generateContent`
+    // Retained protocol helper; Gemini client ingress was retired in v5 D1.
+    #[allow(dead_code)]
     pub fn with_model_from_uri(mut self, uri: &axum::http::Uri) -> Self {
         // 用 path() 而不是 path_and_query()：模型名必须从路径段中解析，
         // 否则 GET /v1beta/models/<id>?key=... 会把 query 拼到 request_model 上。

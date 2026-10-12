@@ -36,7 +36,7 @@ context_window = 500000
 }
 
 #[test]
-fn grokbuild_import_and_switch_write_live_config() {
+fn grokbuild_import_is_skipped_and_switch_is_rejected() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();
     let home = ensure_test_home();
@@ -47,21 +47,9 @@ fn grokbuild_import_and_switch_write_live_config() {
     std::fs::write(&live_path, &imported_config).expect("seed Grok Build config");
 
     let state = create_test_state().expect("create test state");
-    import_default_config_test_hook(&state, AppType::GrokBuild)
-        .expect("import Grok Build default provider");
-
-    let imported = state
-        .db
-        .get_provider_by_id("default", AppType::GrokBuild.as_str())
-        .expect("query imported provider")
-        .expect("imported provider exists");
-    assert_eq!(
-        imported
-            .settings_config
-            .get("config")
-            .and_then(|value| value.as_str()),
-        Some(imported_config.as_str())
-    );
+    assert!(!import_default_config_test_hook(&state, AppType::GrokBuild)
+        .expect("retired import should be skipped"));
+    assert!(state.db.get_all_providers("grokbuild").unwrap().is_empty());
 
     let next_config = grokbuild_config("Relay", "https://new.example/v1", "new-key");
     state
@@ -77,12 +65,20 @@ fn grokbuild_import_and_switch_write_live_config() {
         )
         .expect("save second Grok Build provider");
 
-    switch_provider_test_hook(&state, AppType::GrokBuild, "relay")
-        .expect("switch Grok Build provider");
+    let err = switch_provider_test_hook(&state, AppType::GrokBuild, "relay")
+        .expect_err("retired Grok Build switch must be rejected");
+    assert!(matches!(
+        err,
+        AppError::Localized {
+            key: "app_retired",
+            ..
+        }
+    ));
+    assert_eq!(state.db.get_all_providers("grokbuild").unwrap().len(), 1);
 
     assert_eq!(
         std::fs::read_to_string(&live_path).expect("read switched Grok Build config"),
-        next_config
+        imported_config
     );
     assert_eq!(
         state
@@ -90,7 +86,7 @@ fn grokbuild_import_and_switch_write_live_config() {
             .get_current_provider(AppType::GrokBuild.as_str())
             .expect("read Grok Build current provider")
             .as_deref(),
-        Some("relay")
+        None
     );
 }
 

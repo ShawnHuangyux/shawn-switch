@@ -190,8 +190,6 @@ export const handlers = [
     }),
   ),
 
-  http.post(`${TAURI_ENDPOINT}/is_live_takeover_active`, () => success(false)),
-
   http.post(`${TAURI_ENDPOINT}/get_settings`, () => success(getSettings())),
 
   http.post(`${TAURI_ENDPOINT}/save_settings`, async ({ request }) => {
@@ -320,9 +318,6 @@ export const handlers = [
       grokbuild: false,
     }),
   ),
-
-  http.post(`${TAURI_ENDPOINT}/is_live_takeover_active`, () => success(false)),
-
 
   // Failover / circuit breaker defaults
   http.post(`${TAURI_ENDPOINT}/get_auto_failover_enabled`, () =>

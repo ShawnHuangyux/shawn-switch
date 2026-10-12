@@ -20,8 +20,6 @@ mod stream_check;
 mod sync_support;
 mod xai_oauth;
 
-mod lightweight;
-
 pub use auth::*;
 pub use codex_oauth::*;
 pub use config::*;
@@ -40,5 +38,3 @@ pub use proxy::*;
 pub use settings::*;
 pub use stream_check::*;
 pub use xai_oauth::*;
-
-pub use lightweight::*;

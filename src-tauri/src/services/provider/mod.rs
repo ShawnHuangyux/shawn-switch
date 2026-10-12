@@ -3666,39 +3666,6 @@ impl ProviderService {
         state.db.delete_provider(app_type.as_str(), id)
     }
 
-    /// Remove provider from live config only (for additive mode apps like OpenCode, OpenClaw)
-    ///
-    /// Does NOT delete from database - provider remains in the list.
-    /// This is used when user wants to "remove" a provider from active config
-    /// but keep it available for future use.
-    pub fn remove_from_live_config(
-        state: &AppState,
-        app_type: AppType,
-        id: &str,
-    ) -> Result<(), AppError> {
-        if app_type.is_retired() {
-            return Err(retired_app_error(&app_type));
-        }
-
-        match app_type {
-            // Retired apps (trim-plan 3) have no per-app live removal surface.
-            AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::Pi => {}
-            _ => {
-                return Err(AppError::Message(format!(
-                    "App {} does not support remove from live config",
-                    app_type.as_str()
-                )));
-            }
-        }
-
-        if let Some(mut provider) = state.db.get_provider_by_id(id, app_type.as_str())? {
-            Self::set_provider_live_config_managed(&mut provider, false);
-            state.db.save_provider(app_type.as_str(), &provider)?;
-        }
-
-        Ok(())
-    }
-
     /// Switch to a provider
     ///
     /// Switch flow:

@@ -13,6 +13,10 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["./tests/setupGlobals.ts", "./tests/setupTests.ts"],
     globals: true,
+    include: [
+      "tests/**/*.{test,spec}.{ts,tsx}",
+      "src/**/*.{test,spec}.{ts,tsx}",
+    ],
     exclude: [
       "**/node_modules/**",
       "**/dist/**",
@@ -21,7 +25,10 @@ export default defineConfig({
       "**/.git/**",
     ],
     coverage: {
-      reporter: ["text", "lcov"],
+      provider: "v8",
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: ["src/**/*.{test,spec}.{ts,tsx}", "src/**/*.d.ts"],
+      reporter: ["text", "json-summary", "lcov"],
     },
   },
 });

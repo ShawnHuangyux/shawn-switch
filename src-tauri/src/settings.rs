@@ -441,7 +441,7 @@ impl AppSettings {
             .language
             .as_ref()
             .map(|s| s.trim())
-            .filter(|s| matches!(*s, "en" | "zh" | "zh-TW" | "ja"))
+            .filter(|s| matches!(*s, "en" | "zh"))
             .map(|s| s.to_string());
     }
 
@@ -961,6 +961,25 @@ mod tests {
         );
     }
 
+    /// 日文 / 繁中界面已移除（trim v4 S6）：老 settings 里的这两个值归一为空，
+    /// 前端随后按系统语言回退到 zh / en。
+    #[test]
+    fn retired_languages_normalize_to_none() {
+        for (raw, expected) in [
+            ("ja", None),
+            ("zh-TW", None),
+            ("zh", Some("zh")),
+            ("en", Some("en")),
+        ] {
+            let mut settings = AppSettings {
+                language: Some(raw.to_string()),
+                ..AppSettings::default()
+            };
+            settings.normalize_paths();
+            assert_eq!(settings.language.as_deref(), expected, "language {raw}");
+        }
+    }
+
     /// 老 settings.json 里的云同步字段（WebDAV 带密码、S3、旧版 webdavBackup）
     /// 在 WebDAV/S3 云同步移除后必须仍能反序列化：解析不得失败，其它字段值不得
     /// 丢失，且这些字段不会再出现在重新序列化的结果里（即不会被写回）。
@@ -969,7 +988,7 @@ mod tests {
         let settings: AppSettings = serde_json::from_value(serde_json::json!({
             "showInTray": false,
             "minimizeToTrayOnClose": false,
-            "language": "ja",
+            "language": "en",
             "claudeConfigDir": "/custom/claude",
             "backupRetainCount": 7,
             "webdavSync": {
@@ -999,7 +1018,7 @@ mod tests {
 
         assert!(!settings.show_in_tray);
         assert!(!settings.minimize_to_tray_on_close);
-        assert_eq!(settings.language.as_deref(), Some("ja"));
+        assert_eq!(settings.language.as_deref(), Some("en"));
         assert_eq!(
             settings.claude_config_dir.as_deref(),
             Some("/custom/claude")

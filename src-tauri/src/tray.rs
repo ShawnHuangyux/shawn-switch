@@ -23,23 +23,12 @@ pub struct TrayTexts {
 ///
 /// 镜像前端 `i18n/getInitialLanguage` 的判定顺序，确保首次安装
 /// （`settings.language` 尚未写入）时托盘语言与界面语言一致：
-/// 繁中系统（zh-TW/HK/MO/Hant）→ `zh-TW`，其余 zh → `zh`，
-/// 日文 → `ja`，英文 → `en`，未知区域回退到 `zh`（与前端默认一致）。
+/// 中文变体（含繁体）→ `zh`，英文 / 日文 → `en`，未知区域回退到 `zh`。
 fn map_locale_to_tray_language(locale: &str) -> &'static str {
     let locale = locale.to_lowercase();
-    if locale == "zh" {
+    if locale.starts_with("zh") {
         "zh"
-    } else if locale.starts_with("zh-tw")
-        || locale.starts_with("zh-hk")
-        || locale.starts_with("zh-mo")
-        || locale.starts_with("zh-hant")
-    {
-        "zh-TW"
-    } else if locale.starts_with("zh") {
-        "zh"
-    } else if locale.starts_with("ja") {
-        "ja"
-    } else if locale.starts_with("en") {
+    } else if locale.starts_with("en") || locale.starts_with("ja") {
         "en"
     } else {
         "zh"
@@ -63,20 +52,6 @@ impl TrayTexts {
                 lightweight_mode: "Lightweight Mode",
                 quit: "Quit",
                 _auto_label: "Auto (Failover)",
-            },
-            "ja" => Self {
-                show_main: "メインウィンドウを開く",
-                no_providers_label: "(プロバイダーなし)",
-                lightweight_mode: "軽量モード",
-                quit: "終了",
-                _auto_label: "自動 (フェイルオーバー)",
-            },
-            "zh-TW" => Self {
-                show_main: "開啟主介面",
-                no_providers_label: "(無供應商)",
-                lightweight_mode: "輕量模式",
-                quit: "退出",
-                _auto_label: "自動 (故障轉移)",
             },
             _ => Self {
                 show_main: "打开主界面",
@@ -571,28 +546,19 @@ mod tests {
     }
 
     #[test]
-    fn locale_maps_traditional_chinese_variants_to_zh_tw() {
+    fn locale_maps_all_chinese_variants_to_zh() {
         use super::map_locale_to_tray_language;
         for locale in [
+            "zh",
+            "zh-CN",
+            "zh-SG",
+            "zh-Hans",
+            "zh-Hans-CN",
             "zh-TW",
             "zh-HK",
-            "zh-MO",
             "zh-Hant",
-            "zh-Hant-TW",
             "zh-hant-hk",
         ] {
-            assert_eq!(
-                map_locale_to_tray_language(locale),
-                "zh-TW",
-                "expected {locale} -> zh-TW"
-            );
-        }
-    }
-
-    #[test]
-    fn locale_maps_simplified_chinese_variants_to_zh() {
-        use super::map_locale_to_tray_language;
-        for locale in ["zh", "zh-CN", "zh-SG", "zh-Hans", "zh-Hans-CN"] {
             assert_eq!(
                 map_locale_to_tray_language(locale),
                 "zh",
@@ -602,12 +568,12 @@ mod tests {
     }
 
     #[test]
-    fn locale_maps_japanese_and_english() {
+    fn locale_maps_english_and_japanese_to_en() {
         use super::map_locale_to_tray_language;
-        assert_eq!(map_locale_to_tray_language("ja-JP"), "ja");
-        assert_eq!(map_locale_to_tray_language("ja"), "ja");
         assert_eq!(map_locale_to_tray_language("en-US"), "en");
         assert_eq!(map_locale_to_tray_language("en"), "en");
+        assert_eq!(map_locale_to_tray_language("ja-JP"), "en");
+        assert_eq!(map_locale_to_tray_language("ja"), "en");
     }
 
     #[test]

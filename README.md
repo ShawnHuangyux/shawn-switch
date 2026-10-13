@@ -27,7 +27,7 @@ pnpm install --frozen-lockfile
 pnpm build
 ```
 
-产物在 `src-tauri/target/release/bundle/`（macOS 为 `macos/CC Switch.app` 与 `dmg/`）。已关闭 updater 产物，本地打包不需要任何签名私钥。
+产物在 `src-tauri/target/release/bundle/`（macOS 为 `macos/CC Switch.app` 与 `dmg/`）。已关闭 updater 产物；个人构建使用完整资源封装的 ad-hoc 签名，不需要签名私钥。没有 Apple 公证；系统若阻止首次打开，可在「系统设置 → 隐私与安全性」允许打开。
 
 只读精简合同检查（invoke 注册、en/zh 文案及占位符）：
 

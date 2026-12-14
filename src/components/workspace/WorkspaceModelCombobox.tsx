@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Search } from "lucide-react";
 import {
   Popover,
@@ -38,7 +38,7 @@ export function WorkspaceModelCombobox({
   const [draft, setDraft] = useState(value);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     externalValueRef.current = value;
     if (!composingRef.current) {
       setDraft(value);

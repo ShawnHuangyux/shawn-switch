@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ImeSafeInput } from "@/components/ui/ime-safe-input";
 
@@ -136,5 +138,36 @@ describe("ImeSafeInput", () => {
     // not incorrectly suppressed after reconciliation.
     fireEvent.change(input, { target: { value: '{ "enabled": true }' } });
     expect(onValueChange).toHaveBeenCalledTimes(2);
+  });
+
+  it("syncs hydrated external value before clear and type right after async readiness", async () => {
+    const user = userEvent.setup();
+    function AsyncHydratedInput() {
+      const [ready, setReady] = useState(false);
+      const [value, setValue] = useState("");
+      useEffect(() => {
+        void Promise.resolve().then(() => {
+          setReady(true);
+          setValue("original");
+        });
+      }, []);
+      return (
+        <div>
+          {ready && <span>Hydrated</span>}
+          <ImeSafeInput
+            aria-label="Model"
+            value={value}
+            onValueChange={setValue}
+          />
+        </div>
+      );
+    }
+
+    render(<AsyncHydratedInput />);
+    await screen.findByText("Hydrated");
+    const input = screen.getByLabelText("Model");
+    await user.clear(input);
+    await user.type(input, "draft-a");
+    expect(input).toHaveValue("draft-a");
   });
 });

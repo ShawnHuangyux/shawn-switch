@@ -29,7 +29,7 @@ const ImeSafeInput = React.forwardRef<HTMLInputElement, ImeSafeInputProps>(
     const externalValueRef = React.useRef(value);
     const [draft, setDraft] = React.useState(value);
 
-    React.useEffect(() => {
+    React.useLayoutEffect(() => {
       externalValueRef.current = value;
       if (!composingRef.current) {
         setDraft(value);

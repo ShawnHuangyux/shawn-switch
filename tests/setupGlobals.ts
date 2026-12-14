@@ -9,30 +9,28 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 
 const storage = new Map<string, string>();
 
-if (
-  typeof globalThis.localStorage === "undefined" ||
-  typeof globalThis.localStorage?.getItem !== "function"
-) {
-  Object.defineProperty(globalThis, "localStorage", {
-    value: {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => {
-        storage.set(key, String(value));
-      },
-      removeItem: (key: string) => {
-        storage.delete(key);
-      },
-      clear: () => {
-        storage.clear();
-      },
-      key: (index: number) => Array.from(storage.keys())[index] ?? null,
-      get length() {
-        return storage.size;
-      },
+// Always provide a plain-object Storage implementation so vi.spyOn(localStorage, ...)
+// works consistently across jsdom (whose Storage Proxy treats property assignment as keys)
+// and Node 25 (--no-experimental-webstorage).
+Object.defineProperty(globalThis, "localStorage", {
+  value: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, String(value));
     },
-    configurable: true,
-  });
-}
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+    clear: () => {
+      storage.clear();
+    },
+    key: (index: number) => Array.from(storage.keys())[index] ?? null,
+    get length() {
+      return storage.size;
+    },
+  },
+  configurable: true,
+});
 
 if (!Element.prototype.hasPointerCapture) {
   Element.prototype.hasPointerCapture = () => false;

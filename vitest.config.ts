@@ -11,6 +11,11 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    execArgv: process.allowedNodeEnvironmentFlags.has(
+      "--no-experimental-webstorage",
+    )
+      ? ["--no-experimental-webstorage"]
+      : [],
     setupFiles: ["./tests/setupGlobals.ts", "./tests/setupTests.ts"],
     globals: true,
     include: [

@@ -55,6 +55,8 @@ export function useSettingsForm(): UseSettingsFormResult {
   );
 
   const initialLanguageRef = useRef<Language>("zh");
+  const i18nRef = useRef(i18n);
+  i18nRef.current = i18n;
 
   const readPersistedLanguage = useCallback((): Language => {
     if (typeof window !== "undefined") {
@@ -63,18 +65,15 @@ export function useSettingsForm(): UseSettingsFormResult {
         return normalizeLanguage(stored);
       }
     }
-    return normalizeLanguage(i18n.language);
-  }, [i18n]);
+    return normalizeLanguage(i18nRef.current.language);
+  }, []);
 
-  const syncLanguage = useCallback(
-    (lang: Language) => {
-      const current = normalizeLanguage(i18n.language);
-      if (current !== lang) {
-        void i18n.changeLanguage(lang);
-      }
-    },
-    [i18n],
-  );
+  const syncLanguage = useCallback((lang: Language) => {
+    const current = normalizeLanguage(i18nRef.current.language);
+    if (current !== lang) {
+      void i18nRef.current.changeLanguage(lang);
+    }
+  }, []);
 
   // 初始化设置数据
   useEffect(() => {

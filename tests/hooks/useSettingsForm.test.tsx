@@ -167,7 +167,10 @@ describe("useSettingsForm Hook", () => {
     });
 
     changeLanguageSpy.mockClear();
-    (i18n as any).language = "zh";
+    act(() => {
+      (i18n as any).language = "zh";
+      i18n.emit("languageChanged", "zh");
+    });
 
     act(() => {
       result.current.resetSettings({
@@ -211,7 +214,10 @@ describe("useSettingsForm Hook", () => {
     });
 
     changeLanguageSpy.mockClear();
-    (i18n as any).language = "zh";
+    act(() => {
+      (i18n as any).language = "zh";
+      i18n.emit("languageChanged", "zh");
+    });
 
     act(() => {
       result.current.syncLanguage("zh");

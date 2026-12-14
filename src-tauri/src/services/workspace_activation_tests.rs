@@ -255,8 +255,11 @@ async fn workspace_adopts_legacy_advanced_cli_takeover_without_manual_restore() 
 #[serial]
 async fn desktop_gateway_profile_and_all_seven_selection_combinations() {
     let (base, server) = fixture().await;
-    let apps = ["claude", "codex", "claude-desktop"];
-    for mask in 1..8 {
+    #[cfg(any(target_os = "macos", windows))]
+    let apps: &[&str] = &["claude", "codex", "claude-desktop"];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let apps: &[&str] = &["claude", "codex"];
+    for mask in 1..(1usize << apps.len()) {
         let _home = IsolatedHome::new();
         let db = std::sync::Arc::new(Database::memory().unwrap());
         let state = crate::store::AppState::new(db.clone());
@@ -334,6 +337,28 @@ async fn desktop_gateway_profile_and_all_seven_selection_combinations() {
             state.proxy_service.stop().await.unwrap();
         }
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _home = IsolatedHome::new();
+        let db = std::sync::Arc::new(Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let c = connection(&db, &base, Protocol::Messages);
+        let run = activate(
+            &state,
+            "workspace-0-desktop-unsupported".into(),
+            c.id,
+            1,
+            vec![Selection {
+                app_id: "claude-desktop".into(),
+                model_id: "company-model".into(),
+                model_fallback_policy: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.items[0].state, "failed");
+        assert_eq!(run.items[0].code, "ACTIVATION_FAILED");
+    }
     server.abort();
 }
 #[tokio::test]
@@ -404,6 +429,7 @@ async fn updating_owned_proxy_binding_preserves_previous_revision_until_commit()
         .unwrap();
     server.abort();
 }
+#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 #[serial]
 async fn desktop_exit_restores_safe_files_and_resume_respects_external_edits() {

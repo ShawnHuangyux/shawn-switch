@@ -204,6 +204,7 @@ async fn review_fallback_native_clients_use_real_proxy_and_descend_to_backup() {
     for (app, protocol, endpoint) in [
         ("claude", Protocol::Messages, "v1/messages"),
         ("codex", Protocol::Responses, "v1/responses"),
+        #[cfg(any(target_os = "macos", windows))]
         (
             "claude-desktop",
             Protocol::Messages,

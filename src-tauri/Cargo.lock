@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "cc-switch"
-version = "3.92.0"
+version = "3.92.1"
 dependencies = [
  "arboard",
  "async-stream",

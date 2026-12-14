@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   FolderOpen,
   Monitor,
@@ -15,10 +15,37 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useOptionalTheme } from "@/components/theme-provider";
+import { boundedRead } from "./boundedRead";
 import { settingsApi } from "@/lib/api/settings";
-import type { Settings } from "@/types";
 
 type ThemeChoice = "system" | "light" | "dark";
+
+const labels = {
+  minimizeToTrayOnClose: "关闭时最小化到托盘",
+  autoLaunch: "登录时自动启动",
+  silentStartup: "静默启动",
+};
+type Preference = keyof typeof labels;
+type Preferences = Partial<Record<Preference, boolean>>;
+
+async function readPreferences(): Promise<Preferences> {
+  const [settings, autoLaunch] = await Promise.allSettled([
+    boundedRead(settingsApi.get()),
+    boundedRead(settingsApi.getAutoLaunchStatus()),
+  ]);
+  return {
+    ...(settings.status === "fulfilled" && settings.value
+      ? {
+          minimizeToTrayOnClose: settings.value.minimizeToTrayOnClose ?? true,
+          silentStartup: Boolean(settings.value.silentStartup),
+        }
+      : {}),
+    ...(autoLaunch.status === "fulfilled" &&
+    typeof autoLaunch.value === "boolean"
+      ? { autoLaunch: autoLaunch.value }
+      : {}),
+  };
+}
 
 export function WorkspacePreferencesDialog({
   disabled = false,
@@ -40,32 +67,34 @@ export function WorkspacePreferencesDialog({
   });
   const activeTheme: ThemeChoice = themeContext?.theme ?? fallbackTheme;
 
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [autoLaunch, setAutoLaunch] = useState(false);
+  const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [savingPref, setSavingPref] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [folderStatus, setFolderStatus] = useState<
+    "idle" | "opening" | "failed"
+  >("idle");
+  const session = useRef(0);
+  const changeOpen = (next: boolean) => {
+    if (!next) {
+      session.current += 1;
+      setPreferences(null);
+      setSaveError(null);
+      setFolderStatus("idle");
+    }
+    setOpen(next);
+  };
 
+  // A previous dialog may still be saving. Read only after its write settles.
   useEffect(() => {
-    if (!open) return;
+    if (!open || preferences || savingPref) return;
     let cancelled = false;
-    const load = async () => {
-      try {
-        const [loadedSettings, autoLaunchEnabled] = await Promise.all([
-          settingsApi.get(),
-          settingsApi.getAutoLaunchStatus().catch(() => false),
-        ]);
-        if (!cancelled && loadedSettings) {
-          setSettings(loadedSettings);
-          setAutoLaunch(Boolean(autoLaunchEnabled));
-        }
-      } catch {
-        // Degrade gracefully when running in mock/non-Tauri environments
-      }
-    };
-    void load();
+    void readPreferences().then((next) => {
+      if (!cancelled) setPreferences(next);
+    });
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, preferences, savingPref]);
 
   const selectTheme = (next: ThemeChoice) => {
     if (themeContext) {
@@ -90,36 +119,51 @@ export function WorkspacePreferencesDialog({
     }
   };
 
-  const updateBooleanSetting = async (
-    field: "minimizeToTrayOnClose" | "silentStartup",
-    checked: boolean,
-  ) => {
-    if (!settings || savingPref) return;
-    const nextSettings: Settings = { ...settings, [field]: checked };
-    setSettings(nextSettings);
+  const updatePreference = async (field: Preference, checked: boolean) => {
+    if (!preferences || preferences[field] === undefined || savingPref) return;
+    const started = session.current;
+    setSaveError(null);
+    setPreferences({ ...preferences, [field]: checked });
     setSavingPref(true);
     try {
-      await settingsApi.setWindowPreference(field, checked);
+      if (field === "autoLaunch") {
+        if (!(await settingsApi.setAutoLaunch(checked))) {
+          throw new Error("Auto-launch update was not confirmed");
+        }
+      } else {
+        await settingsApi.setWindowPreference(field, checked);
+      }
     } catch {
-      setSettings(settings);
+      if (started === session.current) {
+        setPreferences(preferences);
+        setSaveError(
+          `「${labels[field]}」保存失败，已恢复原值。请再次切换重试。`,
+        );
+      }
     } finally {
       setSavingPref(false);
     }
   };
 
-  const toggleAutoLaunch = async (checked: boolean) => {
-    if (savingPref) return;
-    const prev = autoLaunch;
-    setAutoLaunch(checked);
-    setSavingPref(true);
+  const openFolder = async () => {
+    const started = session.current;
+    setFolderStatus("opening");
     try {
-      await settingsApi.setAutoLaunch(checked);
+      await settingsApi.openAppConfigFolder();
+      if (started === session.current) setFolderStatus("idle");
     } catch {
-      setAutoLaunch(prev);
-    } finally {
-      setSavingPref(false);
+      if (started === session.current) setFolderStatus("failed");
     }
   };
+
+  const unavailable = preferences
+    ? [
+        preferences.minimizeToTrayOnClose === undefined && "窗口偏好",
+        preferences.autoLaunch === undefined && "自动启动状态",
+      ]
+        .filter(Boolean)
+        .join("和")
+    : "";
 
   return (
     <>
@@ -137,7 +181,7 @@ export function WorkspacePreferencesDialog({
         偏好设置
       </Button>
 
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog open={open} onOpenChange={changeOpen}>
         <DialogContent aria-label="界面与系统偏好" className="sm:max-w-[440px]">
           <DialogHeader className="text-left sm:text-left">
             <DialogTitle>界面与系统偏好</DialogTitle>
@@ -146,7 +190,7 @@ export function WorkspacePreferencesDialog({
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 px-6 py-4 text-sm">
+          <div className="space-y-4 overflow-y-auto px-6 py-4 text-sm">
             <div className="space-y-2">
               <div className="font-medium">外观主题</div>
               <div className="grid grid-cols-3 gap-2">
@@ -178,80 +222,129 @@ export function WorkspacePreferencesDialog({
               </div>
             </div>
 
-            {settings && (
+            {!preferences && (
+              <p role="status">
+                {savingPref ? "正在保存偏好…" : "正在读取偏好…"}
+              </p>
+            )}
+            {preferences && (
               <div className="space-y-3 border-t border-slate-200 pt-3 dark:border-slate-800">
                 <div className="font-medium">窗口与后台运行</div>
-                <label className="flex cursor-pointer items-start gap-2.5 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={settings.minimizeToTrayOnClose ?? true}
-                    disabled={savingPref}
-                    onChange={(e) =>
-                      void updateBooleanSetting(
-                        "minimizeToTrayOnClose",
-                        e.target.checked,
-                      )
-                    }
-                  />
-                  <span>
-                    <span className="block font-medium text-slate-900 dark:text-slate-100">
-                      关闭主窗口时最小化到系统托盘（推荐）
+                {unavailable && (
+                  <div className="flex items-center justify-between gap-2">
+                    <p
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-300"
+                    >
+                      无法读取{unavailable}。
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={savingPref}
+                      onClick={() => {
+                        setPreferences(null);
+                        setSaveError(null);
+                      }}
+                    >
+                      重新读取
+                    </Button>
+                  </div>
+                )}
+                {saveError && (
+                  <p
+                    role="alert"
+                    className="text-xs text-red-700 dark:text-red-300"
+                  >
+                    {saveError}
+                  </p>
+                )}
+                {preferences.minimizeToTrayOnClose !== undefined && (
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={preferences.minimizeToTrayOnClose}
+                      disabled={savingPref}
+                      onChange={(e) =>
+                        void updatePreference(
+                          "minimizeToTrayOnClose",
+                          e.target.checked,
+                        )
+                      }
+                    />
+                    <span>
+                      <span className="block font-medium text-slate-900 dark:text-slate-100">
+                        关闭主窗口时最小化到系统托盘（推荐）
+                      </span>
+                      <span className="mt-0.5 block text-slate-500">
+                        保持本地模型路由与自动降级在后台持续运行。Windows
+                        右下角若未显示图标，可点击任务栏「^」展开隐藏托盘找回。
+                      </span>
                     </span>
-                    <span className="mt-0.5 block text-slate-500">
-                      保持本地模型路由与自动降级在后台持续运行。Windows
-                      右下角若未显示图标，可点击任务栏「^」展开隐藏托盘找回。
-                    </span>
-                  </span>
-                </label>
+                  </label>
+                )}
 
-                <label className="flex cursor-pointer items-start gap-2.5 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={autoLaunch}
-                    disabled={savingPref}
-                    onChange={(e) => void toggleAutoLaunch(e.target.checked)}
-                  />
-                  <span>
-                    <span className="block font-medium text-slate-900 dark:text-slate-100">
-                      登录系统时自动启动
+                {preferences.autoLaunch !== undefined && (
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={preferences.autoLaunch}
+                      disabled={savingPref}
+                      onChange={(e) =>
+                        void updatePreference("autoLaunch", e.target.checked)
+                      }
+                    />
+                    <span>
+                      <span className="block font-medium text-slate-900 dark:text-slate-100">
+                        登录系统时自动启动
+                      </span>
+                      <span className="mt-0.5 block text-slate-500">
+                        开机后自动准备公司模型连接。
+                      </span>
                     </span>
-                    <span className="mt-0.5 block text-slate-500">
-                      开机后自动准备公司模型连接。
-                    </span>
-                  </span>
-                </label>
+                  </label>
+                )}
 
-                <label className="flex cursor-pointer items-start gap-2.5 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={Boolean(settings.silentStartup)}
-                    disabled={savingPref}
-                    onChange={(e) =>
-                      void updateBooleanSetting(
-                        "silentStartup",
-                        e.target.checked,
-                      )
-                    }
-                  />
-                  <span>
-                    <span className="block font-medium text-slate-900 dark:text-slate-100">
-                      启动时静默驻留托盘（不弹出主窗口）
+                {preferences.silentStartup !== undefined && (
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={preferences.silentStartup}
+                      disabled={savingPref}
+                      onChange={(e) =>
+                        void updatePreference("silentStartup", e.target.checked)
+                      }
+                    />
+                    <span>
+                      <span className="block font-medium text-slate-900 dark:text-slate-100">
+                        启动时静默驻留托盘（不弹出主窗口）
+                      </span>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                )}
               </div>
             )}
 
+            {folderStatus === "failed" && (
+              <p
+                role="alert"
+                className="text-xs text-red-700 dark:text-red-300"
+              >
+                无法打开配置与日志目录，请检查目录权限后重试。
+              </p>
+            )}
             <div className="flex items-center justify-between border-t border-slate-200 pt-3 dark:border-slate-800">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="gap-1.5"
-                onClick={() => void settingsApi.openAppConfigFolder()}
+                disabled={folderStatus === "opening"}
+                onClick={() => void openFolder()}
               >
                 <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
                 打开配置与日志目录
@@ -260,7 +353,7 @@ export function WorkspacePreferencesDialog({
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => setOpen(false)}
+                onClick={() => changeOpen(false)}
               >
                 完成
               </Button>

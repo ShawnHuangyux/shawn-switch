@@ -3,7 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BusinessWorkspace } from "@/components/workspace/BusinessWorkspace";
 import { workspaceApi } from "@/lib/api/workspace";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 
 vi.mock("@/lib/api/workspace", () => ({
   workspaceApi: {
@@ -21,6 +21,7 @@ vi.mock("@/lib/api/workspace", () => ({
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn().mockResolvedValue("/tmp/project"),
+  ask: vi.fn().mockResolvedValue(true),
 }));
 
 const api = vi.mocked(workspaceApi);
@@ -93,8 +94,8 @@ describe("BusinessWorkspace", () => {
       })),
     };
     api.status.mockResolvedValue(configured);
-    api.activate.mockResolvedValue({
-      operationId: "op",
+    api.activate.mockImplementation(async (operationId) => ({
+      operationId,
       connectionId: "c1",
       revision: 1,
       state: "completed",
@@ -106,7 +107,7 @@ describe("BusinessWorkspace", () => {
           message: "timeout",
         },
       ],
-    });
+    }));
     render(<BusinessWorkspace />);
     await screen.findByRole("button", { name: "打开客户端" });
     await user.click(screen.getByRole("button", { name: "检查并应用" }));
@@ -342,6 +343,7 @@ describe("BusinessWorkspace", () => {
       expect(api.launch).toHaveBeenCalledWith("codex", null, true),
     );
     expect(api.launch).toHaveBeenCalledTimes(1);
+    expect(ask).toHaveBeenCalledTimes(1);
   });
 
   it("preserves launch and synchronization errors while allowing status recovery instead of stale actions", async () => {
@@ -360,9 +362,10 @@ describe("BusinessWorkspace", () => {
     expect(screen.getByRole("button", { name: "检查并应用" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "重新读取状态" })).toBeEnabled();
     expect(screen.queryByText(/启动请求已提交/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/请勿重复启动/)).not.toBeInTheDocument();
   });
 
-  it("replaces submitted feedback with uncertainty when post-launch synchronization fails", async () => {
+  it("keeps submitted feedback when post-launch synchronization fails", async () => {
     const user = userEvent.setup();
     const restarting = {
       ...status,
@@ -386,12 +389,104 @@ describe("BusinessWorkspace", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "状态同步失败：status unavailable",
     );
-    expect(screen.queryByText(/启动请求已提交/)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "启动请求已提交（不代表模型回答成功）：requested",
+    );
+    expect(screen.getByText(/请勿重复启动/)).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "重启 Claude Desktop" }),
     ).toBeDisabled();
     expect(screen.getByRole("button", { name: "重新读取状态" })).toBeEnabled();
     expect(api.status).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers a submitted CLI session by reading status without creating another session", async () => {
+    const user = userEvent.setup();
+    api.status
+      .mockResolvedValueOnce(status)
+      .mockRejectedValueOnce(new Error("CLI status unavailable"))
+      .mockResolvedValue(status);
+    api.launch.mockResolvedValue({
+      appId: "claude",
+      launched: true,
+      message: "已提交新项目会话",
+    });
+    render(<BusinessWorkspace />);
+    const launch = await screen.findByRole("button", {
+      name: "打开 Claude Code",
+    });
+    await user.click(launch);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "CLI status unavailable",
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("已提交新项目会话");
+    expect(screen.getByText(/请勿重复启动/)).toBeInTheDocument();
+    expect(launch).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "重新读取状态" }));
+    await waitFor(() => expect(launch).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.status).toHaveBeenCalledTimes(3);
+    expect(api.launch).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves both submitted outcomes and stops a launch batch at the first failed status read", async () => {
+    const user = userEvent.setup();
+    const configured = {
+      ...status,
+      clients: status.clients.map((client) => ({
+        ...client,
+        state: "configured" as const,
+        modelId: "company-model",
+        connectionId: "c1",
+        appliedRevision: 1,
+      })),
+    };
+    api.status
+      .mockResolvedValueOnce(configured)
+      .mockResolvedValueOnce(configured)
+      .mockRejectedValueOnce(new Error("Batch status unavailable"))
+      .mockResolvedValue(configured);
+    api.launch.mockImplementation(async (appId) => ({
+      appId,
+      launched: true,
+      message: `submitted ${appId}`,
+    }));
+    render(<BusinessWorkspace />);
+    await user.click(await screen.findByRole("button", { name: "打开客户端" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Batch status unavailable",
+    );
+    expect(screen.getByText(/submitted claude/)).toHaveTextContent(
+      "submitted codex",
+    );
+    expect(screen.getByText(/请勿重复启动/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重新读取状态" }));
+    await screen.findByRole("button", { name: "打开客户端" });
+    expect(api.launch.mock.calls.map(([id]) => id)).toEqual([
+      "claude",
+      "codex",
+    ]);
+  });
+
+  it("keeps manual exit guidance without claiming a submitted launch on a failed status read", async () => {
+    api.status
+      .mockResolvedValueOnce(status)
+      .mockRejectedValue(new Error("sync failed"));
+    api.launch.mockResolvedValue({
+      appId: "codex",
+      launched: false,
+      message: "请先手动退出",
+    });
+    render(<BusinessWorkspace />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "打开 Codex" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("sync failed");
+    expect(screen.getByRole("status")).toHaveTextContent("请先手动退出");
+    expect(
+      screen.queryByText(/启动请求已提交|请勿重复启动/),
+    ).not.toBeInTheDocument();
   });
 
   it("opens a new CLI session to load configuration while preserving existing sessions", async () => {
@@ -600,8 +695,8 @@ describe("BusinessWorkspace", () => {
   });
   it("keeps model choices independent, retries failed rows only, and opens CLI project picker", async () => {
     const user = userEvent.setup();
-    api.activate.mockResolvedValue({
-      operationId: "op",
+    api.activate.mockImplementation(async (operationId) => ({
+      operationId,
       connectionId: "c1",
       revision: 1,
       state: "needs_recovery",
@@ -614,7 +709,7 @@ describe("BusinessWorkspace", () => {
           message: "not installed",
         },
       ],
-    });
+    }));
     render(<BusinessWorkspace onAdvanced={vi.fn()} />);
     await screen.findByText("公司网关");
     const modelInputs = [
@@ -831,7 +926,7 @@ describe("BusinessWorkspace", () => {
     await user.click(screen.getByRole("button", { name: /检查并应用/ }));
     await user.click(screen.getByRole("button", { name: "取消操作" }));
     expect(api.cancel).toHaveBeenCalledWith(api.activate.mock.calls[0][0]);
-    expect(screen.getByRole("status")).toHaveTextContent("安全边界");
+    expect(screen.getByRole("status")).toHaveTextContent("未确认取消");
     await act(async () =>
       resolve({
         operationId: api.activate.mock.calls[0][0],

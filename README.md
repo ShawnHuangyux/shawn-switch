@@ -4,6 +4,8 @@
 
 基于 farion1231/cc-switch（MIT，见 [LICENSE](LICENSE)）。完整架构、状态边界与交接说明见 [docs/handoff.md](docs/handoff.md)（历史 V6 精简记录见 [docs/trim-plan-v6-results.md](docs/trim-plan-v6-results.md)）。
 
+[下载最新工作台版本（macOS Apple Silicon / Windows x64）](https://github.com/ShawnHuangyux/shawn-switch/releases/latest) · [查看本轮回归测试](docs/workspace-stability-round2-2026-12-14.md)
+
 ## 当前核心能力
 
 - **默认入口**：[src/App.tsx](src/App.tsx) 默认挂载 `BusinessWorkspace` 工作台、深链导入对话框与模型降级通知（`LegacyApp` 仅保留代码，无工作台入口）。

@@ -1,6 +1,6 @@
 {
   "name": "cc-switch",
-  "version": "3.92.0",
+  "version": "3.92.1",
   "description": "Business model routing workspace for Claude Code, Codex, Claude Desktop & Hermes",
   "type": "module",
   "scripts": {

@@ -48,6 +48,11 @@ const controls = {
   failReliability: false,
   remount: () => {},
   failNextValidation: false,
+  failNextApply: false,
+  failNextRunRead: false,
+  failNextWindowWrite: false,
+  silentStartup: false,
+  gates: {} as Partial<Record<string, Promise<void>>>,
   standardMode: false,
   codexRunning: true,
   acceptRestart: false,
@@ -61,7 +66,23 @@ const copied = <T,>(value: T): T => structuredClone(value);
 
 async function invoke(command: string, args: Record<string, unknown> = {}) {
   calls.push({ command, args: copied(args) });
+  if (controls.gates[command]) await controls.gates[command];
   switch (command) {
+    case "get_settings":
+      return {
+        minimizeToTrayOnClose: true,
+        silentStartup: controls.silentStartup,
+      };
+    case "get_auto_launch_status":
+      return false;
+    case "set_window_preference":
+      if (controls.failNextWindowWrite) {
+        controls.failNextWindowWrite = false;
+        throw new Error("UI_FIXTURE_PERMISSION_DENIED");
+      }
+      if (args.field === "silentStartup")
+        controls.silentStartup = Boolean(args.enabled);
+      return;
     case "workspace_reliability":
       if (
         args.expectedOperationId !==
@@ -163,6 +184,20 @@ async function invoke(command: string, args: Record<string, unknown> = {}) {
           message,
         })),
       };
+      if (controls.failNextApply) {
+        controls.failNextApply = false;
+        const failed: ActivationRun = {
+          ...run,
+          items: run.items.map((item) => ({
+            ...item,
+            state: "failed",
+            code: "TIMEOUT",
+            message: "模拟应用超时",
+          })),
+        };
+        status = { ...status, runs: [...status.runs, failed] };
+        return copied(failed);
+      }
       status = {
         ...status,
         runs: [...status.runs, run],
@@ -187,6 +222,8 @@ async function invoke(command: string, args: Record<string, unknown> = {}) {
             : client;
         }),
       };
+      // A successful journal commit can precede delivery of the activation response.
+      if (controls.gates.activationReply) await controls.gates.activationReply;
       return copied(run);
     }
     case "plugin:dialog|ask":
@@ -207,7 +244,12 @@ async function invoke(command: string, args: Record<string, unknown> = {}) {
       };
     case "workspace_diagnostics":
       return "模拟诊断信息";
+    case "workspace_cancel":
     case "workspace_run":
+      if (controls.failNextRunRead) {
+        controls.failNextRunRead = false;
+        throw new Error("UI_FIXTURE_RUN_UNAVAILABLE");
+      }
       return copied(
         status.runs.find((run) => run.operationId === args.operationId) ?? null,
       );

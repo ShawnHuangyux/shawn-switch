@@ -277,3 +277,34 @@ describe("connection editor preserves client choices", () => {
     expect(api.activate).not.toHaveBeenCalled();
   });
 });
+
+it("locks the submitted connection until save resolves, preserving edits on failure", async () => {
+  const user = userEvent.setup();
+  let rejectSave!: (error: Error) => void;
+  api.save.mockReturnValueOnce(
+    new Promise((_, reject) => {
+      rejectSave = reject;
+    }),
+  );
+  render(<BusinessWorkspace />);
+  await user.click(await screen.findByRole("button", { name: "编辑连接" }));
+  const fields = ["连接名称", "服务地址", "访问密钥", "协议"].map((name) =>
+    screen.getByLabelText(name),
+  );
+  await user.type(fields[0], " updated");
+  await user.type(fields[2], "fixture-value");
+  await user.click(screen.getByRole("button", { name: "保存连接" }));
+  for (const field of fields) expect(field).toBeDisabled();
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+  await act(async () => rejectSave(new Error("SAVE_FAILED")));
+  expect(await screen.findByRole("alert")).toHaveTextContent("SAVE_FAILED");
+  for (const field of fields) expect(field).toBeEnabled();
+  expect(fields[0]).toHaveValue("Connection A updated");
+  expect(fields[2]).toHaveValue("fixture-value");
+  await user.clear(fields[0]);
+  await user.type(fields[0], "corrected");
+  await user.click(screen.getByRole("button", { name: "保存连接" }));
+  expect(api.save).toHaveBeenCalledTimes(2);
+  expect(api.save.mock.calls[1][0].name).toBe("corrected");
+});

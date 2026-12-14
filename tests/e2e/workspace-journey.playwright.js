@@ -159,6 +159,10 @@ async (page) => {
   assert(await page.getByRole("button", { name: "打开客户端", exact: true }).count() === 0, "draft change leaves launch step");
   await page.getByLabel("Codex模型", { exact: true }).fill("company-model");
   await open.click();
+  await waitText("已取消打开，客户端保持原状。");
+  assert(!(await calls()).some(c => c.command === "workspace_launch"), "declined restart never launches");
+  await page.evaluate(() => { window.__WORKSPACE_E2E__.acceptRestart = true; });
+  await open.click();
   await page
     .getByRole("status")
     .filter({ hasText: "未打开真实客户端" })
@@ -186,6 +190,7 @@ async (page) => {
         }),
       "selected validation IPC",
     );
+  assert(audit.filter(c => c.command === "plugin:dialog|ask").length === 2, "one prompt per desktop restart attempt");
   assert(activated.length === 1, "one activation");
   assert(
     activated[0].args.connectionId === "fixture-connection" &&

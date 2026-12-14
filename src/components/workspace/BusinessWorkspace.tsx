@@ -34,6 +34,13 @@ import { settingsApi } from "@/lib/api/settings";
 import { WorkspaceReliability } from "./WorkspaceReliability";
 import { WorkspaceModelCombobox } from "./WorkspaceModelCombobox";
 import { WorkspacePreferencesDialog } from "./WorkspacePreferencesDialog";
+import {
+  readRetrySnapshot,
+  retryTargets,
+  saveRetrySnapshot,
+} from "./retrySnapshot";
+import { boundedRead } from "./boundedRead";
+import { sameRun, useRunPolling } from "./useRunPolling";
 import { bindingPresentation } from "./bindingPresentation";
 import { readDraftCache, writeDraftCache } from "./draftStorage";
 import {
@@ -163,23 +170,18 @@ export function BusinessWorkspace(_props: Props) {
     string | null
   >(null);
   const [busy, setBusy] = useState(false);
-  const [run, setRun] = useState<ActivationRun | null>(null);
-  const activationInFlight = useRef(false);
-  const runSelections = useRef<WorkspaceSelection[]>([]);
-  useEffect(() => {
-    try {
-      const saved = JSON.parse(
-        localStorage.getItem("cc-switch-workspace-run-selections") || "[]",
-      ) as WorkspaceSelection[];
-      if (Array.isArray(saved))
-        runSelections.current = saved.filter(
-          (s) =>
-            apps.some((a) => a.id === s.appId) && typeof s.modelId === "string",
-        );
-    } catch {
-      /* invalid browser cache isn't backend state */
-    }
+  const [run, setRenderedRun] = useState<ActivationRun | null>(null);
+  // IPC replies can arrive in the same render batch. Invalidate stale callbacks immediately.
+  const currentRun = useRef<ActivationRun | null>(null);
+  const setRun = useCallback((next: ActivationRun | null) => {
+    currentRun.current = next;
+    setRenderedRun(next);
   }, []);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const pendingActivation = useRef<((run: ActivationRun) => void) | null>(null);
+  const rejectedWithoutRecord = useRef<string | null>(null);
+  const observedRun = useRef<string | null>(null);
+  const [retrySnapshot, setRetrySnapshot] = useState(readRetrySnapshot);
   const modelRequest = useRef(0);
   const previousConnectionId = useRef<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
@@ -223,44 +225,48 @@ export function BusinessWorkspace(_props: Props) {
   };
 
   const statusRequest = useRef(0);
-  const refresh = useCallback(async (background = false) => {
-    const request = ++statusRequest.current;
-    const superseded = () => background && statusRequest.current !== request;
-    try {
-      const next = await workspaceApi.status();
-      if (superseded()) return { status: null, error: null };
-      setStatus(next);
-      setStatusUncertain(false);
-      if (next.clients.length && !clientSelectionInitialized.current) {
-        clientSelectionInitialized.current = true;
-        setEnabled(
-          Object.fromEntries(
-            apps.map(({ id }) => [
-              id,
-              next.clients.find((client) => client.appId === id)?.installed ??
-                false,
-            ]),
-          ) as Record<WorkspaceAppId, boolean>,
+  const refresh = useCallback(
+    async (background = false) => {
+      const request = ++statusRequest.current;
+      const superseded = () => background && statusRequest.current !== request;
+      try {
+        const next = await boundedRead(workspaceApi.status(), 10000);
+        if (superseded()) return { status: null, error: null };
+        setStatus(next);
+        setStatusUncertain(false);
+        if (next.clients.length && !clientSelectionInitialized.current) {
+          clientSelectionInitialized.current = true;
+          setEnabled(
+            Object.fromEntries(
+              apps.map(({ id }) => [
+                id,
+                next.clients.find((client) => client.appId === id)?.installed ??
+                  false,
+              ]),
+            ) as Record<WorkspaceAppId, boolean>,
+          );
+        }
+        if (!next.connections.length) setEditorOpen(true);
+        if (!currentRun.current)
+          setRun(next.runs[next.runs.length - 1] ?? null);
+        setSelectedConnectionId((current) =>
+          next.connections.some((c) => c.id === current)
+            ? current
+            : next.connections[0]?.id || "",
         );
+        return { status: next, error: null };
+      } catch (e) {
+        if (superseded()) return { status: null, error: null };
+        const message = errorText(e);
+        setStatusUncertain(true);
+        setError(message);
+        return { status: null, error: message };
+      } finally {
+        setLoading(false);
       }
-      if (!next.connections.length) setEditorOpen(true);
-      setRun((current) => current ?? next.runs[next.runs.length - 1] ?? null);
-      setSelectedConnectionId((current) =>
-        next.connections.some((c) => c.id === current)
-          ? current
-          : next.connections[0]?.id || "",
-      );
-      return { status: next, error: null };
-    } catch (e) {
-      if (superseded()) return { status: null, error: null };
-      const message = errorText(e);
-      setStatusUncertain(true);
-      setError(message);
-      return { status: null, error: message };
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [setRun],
+  );
 
   useEffect(() => {
     void refresh();
@@ -483,6 +489,7 @@ export function BusinessWorkspace(_props: Props) {
       apps.filter(({ id }) => enabled[id]).map(({ id }) => selectionFor(id)),
     [selectionFor, enabled],
   );
+  const retrySelections = retryTargets(retrySnapshot, run, connection);
   const selectedRunNeedsAttention =
     run?.connectionId === connection?.id &&
     run?.revision === connection?.revision &&
@@ -664,26 +671,42 @@ export function BusinessWorkspace(_props: Props) {
     fallbackPolicies,
     enabled,
   ]);
-  useEffect(() => {
-    if (run?.state !== "running") return;
-    let active = true;
-    const timer = window.setInterval(() => {
-      void workspaceApi
-        .run(run.operationId)
-        .then((next) => {
-          if (!active || (!next && activationInFlight.current)) return;
-          setRun(next);
-          if (next?.state !== "running") void refresh();
-        })
-        .catch((e: unknown) => {
-          if (active) setError(errorText(e));
-        });
-    }, 1000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [run?.operationId, run?.state, refresh]);
+  const mayConfirmMissing = (id: string) =>
+    rejectedWithoutRecord.current === id && observedRun.current !== id;
+  const receiveRun = async (next: ActivationRun | null) => {
+    const current = currentRun.current;
+    if (current?.state !== "running") return;
+    if (next) {
+      if (!sameRun(current, next)) return;
+      observedRun.current = next.operationId;
+      const result = journalProgress(
+        next,
+        retrySnapshot?.operationId === next.operationId
+          ? retrySnapshot.selections
+          : [],
+      );
+      setRun(result);
+      if (result.state === "running") return;
+      if (pendingActivation.current) {
+        pendingActivation.current(result);
+        return;
+      }
+      setError(null);
+      setFeedback(activationFeedback(result));
+    } else {
+      if (!mayConfirmMissing(current.operationId) || pendingActivation.current)
+        return;
+      setRun(null);
+      setFeedback("后端未建立此操作，可刷新配置后重试。");
+    }
+    setRefreshingStatus(true);
+    try {
+      await refresh();
+    } finally {
+      setRefreshingStatus(false);
+    }
+  };
+  const polling = useRunPolling(run, receiveRun, mayConfirmMissing);
 
   const openEditor = (c?: ConnectionSummary) => {
     if (operationBusy || saving || statusUncertain) return;
@@ -802,22 +825,57 @@ export function BusinessWorkspace(_props: Props) {
       setBusy(false);
     }
   };
+  const recoverActivation = async (
+    expected: ActivationRun,
+    error: unknown,
+    confirmed: Promise<ActivationRun>,
+    target: WorkspaceSelection[],
+  ) => {
+    rejectedWithoutRecord.current = expected.operationId;
+    setError(errorText(error));
+    let persisted: ActivationRun | null;
+    try {
+      persisted = await Promise.race([
+        confirmed,
+        polling.readRun(expected.operationId),
+      ]);
+      if (persisted && !sameRun(expected, persisted))
+        throw new Error("操作记录不匹配");
+    } catch {
+      setFeedback("暂时无法确认操作结果，正在继续查询；确认前不能重复应用。");
+      return;
+    }
+    const latest = currentRun.current;
+    if (latest && sameRun(latest, expected) && latest.state !== "running")
+      persisted = latest;
+    if (persisted) {
+      observedRun.current = persisted.operationId;
+      persisted = journalProgress(persisted, target);
+    }
+    setRun(persisted);
+    if (persisted?.state === "running") {
+      setFeedback("已查询到后端操作记录，请查看操作状态。");
+      return;
+    }
+    if (persisted) setError(null);
+    setFeedback(
+      persisted
+        ? activationFeedback(persisted)
+        : "后端未建立此操作，可刷新配置后重试。",
+    );
+    const { error: syncError } = await refresh();
+    if (syncError) {
+      setFeedback(null);
+      setError(`${errorText(error)}；状态同步失败：${syncError}`);
+    }
+  };
   const activate = async (onlyFailed = false, card?: WorkspaceSelection) => {
     if (configurationBlocked) return;
     if (!connection) {
       setError("请先保存一个连接");
       return;
     }
-    const failed = new Set(
-      run?.items
-        .filter((item) => item.state === "failed")
-        .map((item) => item.appId),
-    );
-    const target = card
-      ? [card]
-      : onlyFailed
-        ? runSelections.current.filter((item) => failed.has(item.appId))
-        : selections;
+    const target = card ? [card] : onlyFailed ? retrySelections : selections;
     if (!target.length) {
       setError(
         onlyFailed ? "没有可重试的失败项" : "请选择客户端并为其填写模型 ID",
@@ -838,48 +896,49 @@ export function BusinessWorkspace(_props: Props) {
         : "正在应用配置并检查实际路由…",
     );
     const operationId = newOperation(status.operationEpoch);
-    const connectionId = onlyFailed && run ? run.connectionId : connection.id;
-    const revision = onlyFailed && run ? run.revision : connection.revision;
-    runSelections.current = target;
-    try {
-      localStorage.setItem(
-        "cc-switch-workspace-run-selections",
-        JSON.stringify(target),
-      );
-    } catch {
-      // Browser cache is best-effort; activation must still reach the durable
-      // backend journal and release busy via the activation finally block.
-    }
-    activationInFlight.current = true;
-    setRun({
+    const { id: connectionId, revision } = connection;
+    const snapshot = {
+      operationId,
+      connectionId,
+      revision,
+      selections: target,
+    };
+    setRetrySnapshot(snapshot);
+    saveRetrySnapshot(snapshot);
+    const expected: ActivationRun = {
       operationId,
       connectionId,
       revision,
       state: "running",
       items: [],
+    };
+    setRun(expected);
+    const confirmed = new Promise<ActivationRun>((finish) => {
+      pendingActivation.current = finish;
     });
     try {
-      const next = await workspaceApi.activate(
-        operationId,
-        connectionId,
-        revision,
-        target,
-      );
+      // An authoritative journal result can finish an operation even if its
+      // original IPC never returns. Only a direct reply may continue a launch.
+      const { next, direct } = await Promise.race([
+        workspaceApi
+          .activate(operationId, connectionId, revision, target)
+          .then((next) => ({ next, direct: true })),
+        confirmed.then(async (next) => {
+          // A normal IPC reply can arrive just after the journal commit.
+          if (card && next.state === "completed")
+            await new Promise((resolve) => window.setTimeout(resolve, 500));
+          return { next, direct: false };
+        }),
+      ]);
       setRun(next);
-      setFeedback(
-        next.state === "cancelled"
-          ? "操作已取消；已完成项目不会自动恢复。"
-          : next.state === "completed" &&
-              next.items.length > 0 &&
-              next.items.every((item) => item.state === "succeeded")
-            ? "配置已应用；请按需手动打开客户端。"
-            : "操作完成，部分客户端需要处理。",
-      );
+      setFeedback(activationFeedback(next));
+      if (next.state === "running") return;
       const synced = await refresh();
       if (!synced.status) {
         setFeedback(null);
         setError(`配置已提交；状态同步失败：${synced.error}`);
       } else if (
+        direct &&
         next.state === "completed" &&
         next.items.some(
           (item) => item.appId === card?.appId && item.state === "succeeded",
@@ -888,37 +947,35 @@ export function BusinessWorkspace(_props: Props) {
         return synced.status;
       }
     } catch (e) {
-      setError(errorText(e));
-      try {
-        // An IPC error does not prove that configuration was never applied.
-        // Reconcile the durable journal before allowing another operation.
-        const persisted = await workspaceApi.run(operationId);
-        setRun(persisted);
-        setFeedback(
-          persisted
-            ? "已查询到后端操作记录，请查看操作状态。"
-            : "后端未建立此操作，可刷新配置后重试。",
-        );
-        const { error: syncError } = await refresh();
-        if (syncError) {
-          setFeedback(null);
-          setError(`${errorText(e)}；状态同步失败：${syncError}`);
-        }
-      } catch {
-        setFeedback("暂时无法确认操作结果，正在继续查询；确认前不能重复应用。");
-      }
+      await recoverActivation(expected, e, confirmed, target);
     } finally {
-      activationInFlight.current = false;
+      pendingActivation.current = null;
       setBusy(false);
     }
   };
   const cancel = async () => {
-    if (!run) return;
+    if (run?.state !== "running" || cancellingId === run.operationId) return;
+    const { operationId } = run;
+    const isCurrent = () =>
+      currentRun.current?.operationId === operationId &&
+      currentRun.current.state === "running";
+    setCancellingId(operationId);
+    setError(null);
     try {
-      const next = await workspaceApi.cancel(run.operationId);
-      if (next) setRun(next);
-      setFeedback("已请求取消，后端将在安全边界停止。");
+      const next = await workspaceApi.cancel(operationId);
+      if (!isCurrent()) return;
+      if (!next || !sameRun(next, run)) {
+        setCancellingId(null);
+        setFeedback("未确认取消，请查看操作状态或重试。");
+      } else if (next.state === "running") {
+        observedRun.current = next.operationId;
+        setFeedback("已请求取消，后端将在安全边界停止。");
+      } else {
+        await receiveRun(next);
+      }
     } catch (e) {
+      if (!isCurrent()) return;
+      setCancellingId(null);
       setError(errorText(e));
     }
   };
@@ -927,6 +984,7 @@ export function BusinessWorkspace(_props: Props) {
     card?: WorkspaceSelection,
     presetWorkspace?: string,
     onOutcome?: (message: string) => void,
+    confirmedRestarts: readonly WorkspaceAppId[] = [],
   ): Promise<boolean> => {
     if (configurationBlocked) return false;
     setLaunching(appId);
@@ -979,22 +1037,19 @@ export function BusinessWorkspace(_props: Props) {
           return false;
         }
         restart = client.state === "restart_required";
-        const isDesktop = appId !== "claude" && appId !== "hermes";
-        if (
-          restart &&
-          isDesktop &&
-          !(await ask(
-            `模型配置已应用。请先保存 ${appName} 中的工作，现在重启以加载新配置吗？`,
-            {
-              title: `重启 ${appName}`,
-              okLabel: "立即重启",
-              cancelLabel: "稍后",
-            },
-          ))
-        ) {
-          setFeedback(`配置已应用，下次重启 ${appName} 时生效。`);
-          return false;
-        }
+      }
+      if (
+        restart &&
+        isDesktop(appId) &&
+        !confirmedRestarts.includes(appId) &&
+        !(await confirmRestart([appId], Boolean(card)))
+      ) {
+        setFeedback(
+          card
+            ? `配置已应用，下次重启 ${appName} 时生效。`
+            : "已取消打开，客户端保持原状。",
+        );
+        return false;
       }
       requested = true;
       const result = await workspaceApi.launch(appId, workspace, restart);
@@ -1008,8 +1063,9 @@ export function BusinessWorkspace(_props: Props) {
       }
       const { error: syncError } = await refresh();
       if (syncError) {
-        if (!onOutcome && result.launched) setFeedback(null);
-        setError(`状态同步失败：${syncError}`);
+        setError(
+          `状态同步失败：${syncError}${result.launched ? "。请先重新读取状态，请勿重复启动。" : ""}`,
+        );
         return false;
       }
       return true;
@@ -1026,6 +1082,7 @@ export function BusinessWorkspace(_props: Props) {
     }
   };
   const openSelected = async () => {
+    if (configurationBlocked) return;
     const targets = clients.filter(
       (client) => enabled[client.appId] && isLaunchable(client),
     );
@@ -1038,9 +1095,35 @@ export function BusinessWorkspace(_props: Props) {
       setFeedback((previous) =>
         previous ? `${previous}；${message}` : message,
       );
-    for (const client of targets) {
-      if (!(await launch(client.appId, undefined, undefined, reportOutcome)))
-        break;
+    const restarts = targets
+      .filter(
+        (client) =>
+          client.state === "restart_required" && isDesktop(client.appId),
+      )
+      .map((client) => client.appId);
+    setBusy(true);
+    setError(null);
+    try {
+      if (restarts.length && !(await confirmRestart(restarts))) {
+        setFeedback("已取消打开，客户端保持原状。");
+        return;
+      }
+      for (const client of targets) {
+        if (
+          !(await launch(
+            client.appId,
+            undefined,
+            undefined,
+            reportOutcome,
+            restarts,
+          ))
+        )
+          break;
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
     }
   };
   const restore = async (client: WorkspaceClientStatus) => {
@@ -1368,6 +1451,7 @@ export function BusinessWorkspace(_props: Props) {
                     名称
                     <input
                       aria-label="连接名称"
+                      disabled={saving}
                       className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       value={form.name}
                       onChange={(e) =>
@@ -1379,6 +1463,7 @@ export function BusinessWorkspace(_props: Props) {
                     服务地址
                     <input
                       aria-label="服务地址"
+                      disabled={saving}
                       className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       placeholder="https://gateway.example/v1"
                       value={form.baseUrl}
@@ -1394,6 +1479,7 @@ export function BusinessWorkspace(_props: Props) {
                     <div className="relative mt-1 flex items-center">
                       <input
                         aria-label="访问密钥"
+                        disabled={saving}
                         type={showApiKey ? "text" : "password"}
                         autoComplete="new-password"
                         placeholder={
@@ -1521,15 +1607,20 @@ export function BusinessWorkspace(_props: Props) {
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={cancellingId === run.operationId}
                       onClick={() => void cancel()}
                     >
-                      取消操作
+                      {cancellingId === run.operationId
+                        ? "取消中…"
+                        : "取消操作"}
                     </Button>
                   ) : (
                     run.items.some((item) => item.state === "failed") && (
                       <Button
                         size="sm"
-                        disabled={configurationBlocked}
+                        disabled={
+                          configurationBlocked || !retrySelections.length
+                        }
                         onClick={() => void activate(true)}
                       >
                         仅重试失败项
@@ -1537,6 +1628,39 @@ export function BusinessWorkspace(_props: Props) {
                     )
                   )}
                 </div>
+                {run.state === "running" &&
+                  (polling.warning || polling.elapsed >= 5) && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <span>
+                        已等待 {polling.elapsed} 秒。
+                        {polling.warning || "正在确认应用结果。"}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={polling.reading}
+                        onClick={polling.queryNow}
+                      >
+                        {polling.reading ? "查询中…" : "立即查询"}
+                      </Button>
+                    </div>
+                  )}
+                {run.state !== "running" &&
+                  run.items.some((item) => item.state === "failed") && (
+                    <p className="mt-1 break-words text-xs text-slate-500 dark:text-slate-300">
+                      {retrySelections.length
+                        ? "将按原配置重试：" +
+                          retrySelections
+                            .map(
+                              (item) =>
+                                label(item.appId) + " · " + item.modelId,
+                            )
+                            .join("、")
+                        : run.connectionId !== connection?.id
+                          ? "请切回原连接后重试失败项。"
+                          : "原配置已变更或重试记录不可用，请重新检查并应用。"}
+                    </p>
+                  )}
                 {run.items.length > 0 && (
                   <ul className="mt-2 space-y-1 text-xs">
                     {run.items.map((item) => (
@@ -2114,6 +2238,38 @@ export function BusinessWorkspace(_props: Props) {
 }
 function label(id: string) {
   return apps.find((app) => app.id === id)?.label ?? id;
+}
+function isDesktop(id: WorkspaceAppId) {
+  return id === "codex" || id === "claude-desktop";
+}
+function confirmRestart(ids: WorkspaceAppId[], applied = false) {
+  const names = ids.map(label).join("、");
+  return ask(
+    `${applied ? "模型配置已应用。" : ""}请先保存 ${names} 中的工作，现在重启以加载配置吗？`,
+    { title: `重启 ${names}`, okLabel: "立即重启", cancelLabel: "稍后" },
+  );
+}
+// The backend can flag a repair before all selected clients have been processed.
+function journalProgress(
+  next: ActivationRun,
+  selections: WorkspaceSelection[],
+): ActivationRun {
+  if (
+    next.state === "needs_recovery" &&
+    selections.some((s) => !next.items.some((item) => item.appId === s.appId))
+  ) {
+    return { ...next, state: "running" };
+  }
+  return next;
+}
+function activationFeedback(next: ActivationRun) {
+  if (next.state === "cancelled") return "操作已取消；已完成项目不会自动恢复。";
+  if (next.state === "running") return "正在应用配置并检查实际路由…";
+  return next.state === "completed" &&
+    next.items.length > 0 &&
+    next.items.every((item) => item.state === "succeeded")
+    ? "配置已应用；请按需手动打开客户端。"
+    : "操作完成，部分客户端需要处理。";
 }
 function isLaunchable(client: WorkspaceClientStatus) {
   return client.state === "configured" || client.state === "restart_required";

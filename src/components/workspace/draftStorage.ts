@@ -31,7 +31,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const model = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 1024;
-function parsePolicy(value: unknown): SavedPolicy | null {
+export function parsePolicy(value: unknown): SavedPolicy | null {
   if (
     !object(value) ||
     typeof value.enabled !== "boolean" ||

@@ -3,16 +3,33 @@ use serial_test::serial;
 pub(super) struct IsolatedHome {
     _dir: tempfile::TempDir,
     previous: Option<std::ffi::OsString>,
+    #[cfg(windows)]
+    previous_local_appdata: Option<std::ffi::OsString>,
+    #[cfg(windows)]
+    previous_appdata: Option<std::ffi::OsString>,
 }
 impl IsolatedHome {
     pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("CC_SWITCH_TEST_HOME");
+        #[cfg(windows)]
+        let previous_local_appdata = std::env::var_os("LOCALAPPDATA");
+        #[cfg(windows)]
+        let previous_appdata = std::env::var_os("APPDATA");
         std::env::set_var("CC_SWITCH_TEST_HOME", dir.path());
+        #[cfg(windows)]
+        {
+            std::env::set_var("LOCALAPPDATA", dir.path().join("AppData").join("Local"));
+            std::env::set_var("APPDATA", dir.path().join("AppData").join("Roaming"));
+        }
         crate::settings::reload_settings().unwrap();
         Self {
             _dir: dir,
             previous,
+            #[cfg(windows)]
+            previous_local_appdata,
+            #[cfg(windows)]
+            previous_appdata,
         }
     }
 }
@@ -22,6 +39,17 @@ impl Drop for IsolatedHome {
             Some(v) => std::env::set_var("CC_SWITCH_TEST_HOME", v),
             None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
         };
+        #[cfg(windows)]
+        {
+            match &self.previous_local_appdata {
+                Some(v) => std::env::set_var("LOCALAPPDATA", v),
+                None => std::env::remove_var("LOCALAPPDATA"),
+            };
+            match &self.previous_appdata {
+                Some(v) => std::env::set_var("APPDATA", v),
+                None => std::env::remove_var("APPDATA"),
+            };
+        }
         crate::settings::reload_settings().unwrap();
     }
 }

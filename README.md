@@ -41,4 +41,4 @@ macOS 交叉构建 Windows x64 NSIS 见 [scripts/build-windows-from-macos.sh](sc
 ## 注意
 
 - 数据库 schema 为本 fork 的 v19，与上游同编号版本含义不同，**不要让上游版本的 CC Switch 打开 `~/.cc-switch`**。数据库版本不兼容时，从 `~/.cc-switch/backups/` 恢复迁移前的自动备份。
-- `origin` 指向上游仓库，**不要向 `origin` 推送**；如需从上游取修复，只按需 cherry-pick 与路由相关的提交并跑全套检查。
+- `origin` 指向私有仓库 `ShawnHuangyux/shawn-switch`；`upstream` 指向上游仓库 `farion1231/cc-switch`（已配置 `pushurl = DISABLED`），**不要向 `upstream` 推送**。如需从上游取修复，只按需 cherry-pick 与路由相关的提交并跑全套检查。

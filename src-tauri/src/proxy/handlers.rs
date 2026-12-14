@@ -831,6 +831,61 @@ pub async fn handle_responses(
     handle_responses_for_app(state, request, AppType::Codex, "Codex", "codex").await
 }
 
+pub async fn handle_hermes_responses(
+    State(state): State<ProxyState>,
+    request: axum::extract::Request,
+) -> Result<axum::response::Response, ProxyError> {
+    validate_hermes_gateway_auth(&state.db, request.headers())?;
+    handle_responses_for_app(state, request, AppType::Hermes, "Hermes", "hermes").await
+}
+
+fn validate_hermes_gateway_auth(
+    db: &crate::database::Database,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), ProxyError> {
+    let expected = db
+        .get_setting("hermes_gateway_token")
+        .map_err(|e| ProxyError::AuthError(e.to_string()))?
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ProxyError::AuthError("Hermes 网关尚未配置".into()))?;
+    let actual = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    if actual != Some(expected.as_str()) {
+        return Err(ProxyError::AuthError("Hermes 网关凭据无效".into()));
+    }
+    if !crate::hermes_config::requires_local_gateway(db)
+        .map_err(|e| ProxyError::ConfigError(e.to_string()))?
+    {
+        return Err(ProxyError::ConfigError("Hermes 尚未绑定工作区模型".into()));
+    }
+    Ok(())
+}
+
+pub async fn handle_hermes_models(
+    State(state): State<ProxyState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ProxyError> {
+    validate_hermes_gateway_auth(&state.db, &headers)?;
+    let providers = state
+        .provider_router
+        .select_providers("hermes")
+        .await
+        .map_err(|e| ProxyError::DatabaseError(e.to_string()))?;
+    let provider = providers.first().ok_or(ProxyError::NoAvailableProvider)?;
+    let model = provider
+        .settings_config
+        .pointer("/ccSwitchWorkspace/modelId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProxyError::ConfigError("Hermes 模型未配置".into()))?;
+    Ok(Json(
+        json!({"object":"list","data":[{"id":model,"object":"model","owned_by":"cc-switch"}]}),
+    ))
+}
+
 async fn handle_responses_for_app(
     state: ProxyState,
     request: axum::extract::Request,
@@ -1291,7 +1346,10 @@ async fn handle_codex_chat_to_responses_transform(
         return handle_codex_chat_error_response(response, ctx, status).await;
     }
 
-    if is_stream || response.is_sse() {
+    // A compatible upstream may ignore stream:true and send a complete JSON
+    // completion. Honor that declared representation; the SSE parser cannot
+    // recover its message content. Unknown media types retain streaming behavior.
+    if response.is_sse() || (is_stream && !response.is_json()) {
         let stream = response.bytes_stream();
         let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
         let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
@@ -1981,6 +2039,8 @@ fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
         ProxyError::ForwardFailed(_) => "cc_switch_forward_failed",
         ProxyError::Timeout(_) | ProxyError::StreamIdleTimeout(_) => "cc_switch_timeout",
         ProxyError::NoAvailableProvider => "cc_switch_no_available_provider",
+        ProxyError::ModelCircuitOpen(_) => "cc_switch_model_circuit_open",
+        ProxyError::ModelLatencyDeferred(_) => "cc_switch_model_latency_deferred",
         ProxyError::AllProvidersCircuitOpen => "cc_switch_all_providers_circuit_open",
         ProxyError::NoProvidersConfigured => "cc_switch_no_providers_configured",
         ProxyError::MaxRetriesExceeded => "cc_switch_max_retries_exceeded",
@@ -2719,7 +2779,30 @@ async fn log_usage(
 }
 
 #[cfg(test)]
+#[path = "handler_chat_response_tests.rs"]
+mod chat_response_tests;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn hermes_gateway_rejects_missing_foreign_and_unbound_credentials() {
+        let db = crate::database::Database::memory().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(super::validate_hermes_gateway_auth(&db, &headers).is_err());
+        db.set_setting("hermes_gateway_token", "hermes-test-token")
+            .unwrap();
+        assert!(super::validate_hermes_gateway_auth(&db, &headers).is_err());
+        for token in [
+            "Bearer cc-switch-proxy",
+            "Bearer desktop-test-token",
+            "Basic hermes-test-token",
+            "Bearer hermes-test-token",
+        ] {
+            headers.insert(axum::http::header::AUTHORIZATION, token.parse().unwrap());
+            assert!(super::validate_hermes_gateway_auth(&db, &headers).is_err());
+        }
+    }
+
     use super::{
         body_looks_like_sse, chat_sse_to_response_value, classify_body_for_diagnostics,
         codex_proxy_error_json, responses_sse_stream_to_anthropic_message,

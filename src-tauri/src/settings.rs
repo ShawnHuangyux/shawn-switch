@@ -581,6 +581,20 @@ where
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowPreference {
+    MinimizeToTrayOnClose,
+    SilentStartup,
+}
+
+pub fn set_window_preference(field: WindowPreference, enabled: bool) -> Result<(), AppError> {
+    mutate_settings(|settings| match field {
+        WindowPreference::MinimizeToTrayOnClose => settings.minimize_to_tray_on_close = enabled,
+        WindowPreference::SilentStartup => settings.silent_startup = enabled,
+    })
+}
+
 pub fn is_codex_third_party_history_provider_bucket_migrated() -> bool {
     get_settings()
         .local_migrations
@@ -825,6 +839,41 @@ pub fn get_effective_current_provider(
     db: &crate::database::Database,
     app_type: &AppType,
 ) -> Result<Option<String>, AppError> {
+    resolve_current_provider(db, app_type, true)
+}
+
+/// Observational IPC must not repair a stale pointer while inspecting it.
+pub(crate) fn read_effective_current_provider(
+    db: &crate::database::Database,
+    app_type: &AppType,
+) -> Result<Option<String>, AppError> {
+    resolve_current_provider(db, app_type, false)
+}
+
+fn resolve_current_provider(
+    db: &crate::database::Database,
+    app_type: &AppType,
+    repair_stale_pointer: bool,
+) -> Result<Option<String>, AppError> {
+    // A business-workspace binding owns the live client configuration. Its
+    // database projection must win over a stale legacy settings-page pointer;
+    // otherwise the proxy can silently route to the secondary page provider.
+    if let Some(db_id) = db.get_current_provider(app_type.as_str())? {
+        if db
+            .get_provider_by_id(&db_id, app_type.as_str())?
+            .is_some_and(|provider| {
+                provider
+                    .settings_config
+                    .get("ccSwitchWorkspace")
+                    .and_then(|value| value.get("connectionId"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+            })
+        {
+            return Ok(Some(db_id));
+        }
+    }
+
     // 1. 从本地 settings 读取
     if let Some(local_id) = get_current_provider(app_type) {
         // 2. 验证该 ID 在数据库中存在
@@ -834,13 +883,14 @@ pub fn get_effective_current_provider(
             return Ok(Some(local_id));
         }
 
-        // 3. 不存在，清理本地 settings
-        log::warn!(
-            "本地 settings 中的供应商 {} ({}) 在数据库中不存在，将清理并 fallback 到数据库",
-            local_id,
-            app_type.as_str()
-        );
-        let _ = set_current_provider(app_type, None);
+        if repair_stale_pointer {
+            log::warn!(
+                "本地 settings 中的供应商 {} ({}) 在数据库中不存在，将清理并 fallback 到数据库",
+                local_id,
+                app_type.as_str()
+            );
+            let _ = set_current_provider(app_type, None);
+        }
     }
 
     // Fallback 到数据库的 is_current

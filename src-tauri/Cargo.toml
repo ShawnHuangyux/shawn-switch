@@ -1,6 +1,6 @@
 [package]
 name = "cc-switch"
-version = "3.91.0"
+version = "3.92.0"
 description = "Model routing assistant for Claude Code, Claude Desktop & Codex"
 authors = ["Jason Young"]
 license = "MIT"
@@ -24,6 +24,7 @@ tauri-build = { version = "2.4.0", features = [] }
 
 [dependencies]
 serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_yaml = "0.9.34"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
@@ -104,5 +105,6 @@ panic = "unwind"
 strip = "symbols"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 serial_test = "3"
 tempfile = "3"

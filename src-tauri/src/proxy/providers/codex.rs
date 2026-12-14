@@ -417,7 +417,24 @@ pub fn resolve_codex_chat_reasoning_config(
     {
         normalize_codex_chat_reasoning_config(config)
     } else {
-        infer_codex_chat_reasoning_config(provider, body)?
+        infer_codex_chat_reasoning_config(provider, body).or_else(|| {
+            // Company model IDs can be opaque aliases. Preserve an explicit
+            // client effort using the configured OpenAI Chat wire contract,
+            // rather than silently discarding it because the alias is unknown.
+            // Vendor rules and explicit capability metadata retain precedence;
+            // an upstream that rejects effort must return its visible error.
+            crate::services::workspace::is_workspace_provider(provider).then(|| {
+                CodexChatReasoningConfig {
+                    supports_thinking: Some(false),
+                    supports_effort: Some(true),
+                    thinking_param: Some("none".into()),
+                    effort_param: Some("reasoning_effort".into()),
+                    effort_value_mode: Some("passthrough".into()),
+                    output_format: Some("auto".into()),
+                    effort_levels: None,
+                }
+            })
+        })?
     };
 
     // zen 的合法 effort 档位是逐模型的（models.dev：glm-5.2 仅 high|max、
@@ -993,6 +1010,10 @@ impl ProviderAdapter for CodexAdapter {
         )])
     }
 }
+
+#[cfg(test)]
+#[path = "workspace_codex_journey_tests.rs"]
+mod workspace_journey_tests;
 
 #[cfg(test)]
 mod tests {

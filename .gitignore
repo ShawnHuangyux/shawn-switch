@@ -34,3 +34,5 @@ docs/trim-baseline/
 # Local dependency caches and test reports
 .pnpm-store/
 coverage/
+.playwright-mcp/
+output/

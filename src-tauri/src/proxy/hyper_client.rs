@@ -236,6 +236,11 @@ impl ProxyResponse {
     }
 }
 
+pub(crate) enum WireEvent<'a> {
+    Dispatch,
+    Retrying(&'a ProxyError),
+}
+
 /// Send an HTTP request with header-case preservation.
 ///
 /// Uses a two-tier strategy:
@@ -255,7 +260,7 @@ impl ProxyResponse {
 /// `log_display` is a caller-supplied, already-sanitized string used only for
 /// logging; this layer never derives a log value from the raw `uri`.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_request(
+pub(crate) async fn send_request(
     uri: http::Uri,
     log_display: &str,
     method: http::Method,
@@ -264,6 +269,7 @@ pub async fn send_request(
     body: Vec<u8>,
     timeout: std::time::Duration,
     proxy_url: Option<&str>,
+    mut observe: impl FnMut(WireEvent<'_>),
 ) -> Result<ProxyResponse, ProxyError> {
     // Extract our own OriginalHeaderCases if available
     let original_cases = original_extensions.get::<OriginalHeaderCases>().cloned();
@@ -287,7 +293,15 @@ pub async fn send_request(
         // Primary path: use raw write + hyper handshake for exact header casing
         let result = tokio::time::timeout(
             timeout,
-            send_raw_request(&uri, &method, &headers, original_cases, &body, proxy_url),
+            send_raw_request(
+                &uri,
+                &method,
+                &headers,
+                original_cases,
+                &body,
+                proxy_url,
+                || observe(WireEvent::Dispatch),
+            ),
         )
         .await
         .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?;
@@ -299,6 +313,7 @@ pub async fn send_request(
                     // Don't bypass configured proxy with direct connect fallback
                     return Err(e);
                 }
+                observe(WireEvent::Retrying(&e));
                 log::warn!("[HyperClient] Raw write failed, falling back to hyper-util: {e}");
                 // Fall through to hyper-util Client
             }
@@ -316,6 +331,7 @@ pub async fn send_request(
     *req.extensions_mut() = original_extensions;
 
     let client = global_hyper_client();
+    observe(WireEvent::Dispatch);
     let resp = tokio::time::timeout(timeout, client.request(req))
         .await
         .map_err(|_| ProxyError::Timeout(format!("请求超时: {}s", timeout.as_secs())))?
@@ -392,6 +408,7 @@ async fn send_raw_request(
     original_cases: &OriginalHeaderCases,
     body: &[u8],
     proxy_url: Option<&str>,
+    dispatch: impl FnOnce(),
 ) -> Result<ProxyResponse, ProxyError> {
     use tokio::io::AsyncWriteExt;
 
@@ -427,6 +444,7 @@ async fn send_raw_request(
             .await
             .map_err(|e| ProxyError::ForwardFailed(format!("TLS handshake failed: {e}")))?;
 
+        dispatch();
         tls_stream
             .write_all(&raw)
             .await
@@ -440,6 +458,7 @@ async fn send_raw_request(
         do_hyper_response(filtered, method.clone()).await
     } else {
         let mut stream = stream;
+        dispatch();
         stream
             .write_all(&raw)
             .await

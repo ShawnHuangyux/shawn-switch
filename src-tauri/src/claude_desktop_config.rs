@@ -213,6 +213,20 @@ pub fn get_config_library_path() -> Result<PathBuf, AppError> {
     Ok(current_platform_paths()?.config_library_path)
 }
 
+/// Files mutated by Desktop configuration, shared with workspace snapshots.
+pub(crate) fn get_configuration_paths() -> Result<Vec<PathBuf>, AppError> {
+    Ok(configuration_paths(&current_platform_paths()?))
+}
+
+fn configuration_paths(paths: &ClaudeDesktopPaths) -> Vec<PathBuf> {
+    vec![
+        paths.normal_config_path.clone(),
+        paths.threep_config_path.clone(),
+        paths.profile_path.clone(),
+        paths.meta_path.clone(),
+    ]
+}
+
 pub fn default_proxy_routes() -> Vec<ClaudeDesktopDefaultRoute> {
     DEFAULT_PROXY_ROUTES.to_vec()
 }
@@ -223,6 +237,24 @@ pub fn is_compatible_direct_provider(provider: &Provider) -> bool {
 
 pub fn is_official_provider(provider: &Provider) -> bool {
     provider.id == CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID
+}
+
+/// Resolve Desktop's gateway demand independently of CLI live takeover.
+/// A selected third-party Proxy provider expresses demand until client bindings
+/// provide an explicit desired-enabled state. Manual stop lasts for this session.
+pub(crate) fn requires_local_gateway(db: &Database) -> Result<bool, AppError> {
+    let Some(id) = crate::settings::get_effective_current_provider(
+        db,
+        &crate::app_config::AppType::ClaudeDesktop,
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some(provider) = db.get_provider_by_id(&id, "claude-desktop")? else {
+        return Ok(false);
+    };
+    Ok(!is_official_provider(&provider)
+        && matches!(provider_mode(&provider), ClaudeDesktopMode::Proxy))
 }
 
 pub fn provider_mode(provider: &Provider) -> ClaudeDesktopMode {
@@ -976,6 +1008,9 @@ fn apply_provider_to_paths_inner(
     provider: &Provider,
     paths: &ClaudeDesktopPaths,
 ) -> Result<(), AppError> {
+    // Validate the existing profile before creating credentials or mutating
+    // deployment files. Only an absent file may start as a new empty profile.
+    let mut merged = read_profile_for_merge(&paths.profile_path)?;
     let profile = match provider_mode(provider) {
         ClaudeDesktopMode::Direct => {
             let credentials = direct_gateway_credentials(provider)?;
@@ -1002,9 +1037,38 @@ fn apply_provider_to_paths_inner(
         }
     };
 
+    // Only inference routing is owned by model switching. Preserve MCP,
+    // permissions, egress restrictions and unknown future client settings.
+    let obj = merged
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("现有 Claude Desktop profile 不是对象，未覆盖".into()))?;
+    for key in [
+        "inferenceGatewayApiKey",
+        "inferenceGatewayAuthScheme",
+        "inferenceGatewayBaseUrl",
+        "inferenceProvider",
+        "inferenceModels",
+    ] {
+        match profile.get(key) {
+            Some(value) => {
+                obj.insert(key.into(), value.clone());
+            }
+            None => {
+                obj.remove(key);
+            }
+        }
+    }
+    // Retain existing non-routing values; defaults are needed only for a new profile.
+    for key in ["coworkEgressAllowedHosts", "disableDeploymentModeChooser"] {
+        if !obj.contains_key(key) {
+            if let Some(value) = profile.get(key) {
+                obj.insert(key.into(), value.clone());
+            }
+        }
+    }
     write_deployment_mode(&paths.normal_config_path, "3p")?;
     write_deployment_mode(&paths.threep_config_path, "3p")?;
-    write_json_file(&paths.profile_path, &profile)?;
+    crate::config::write_json_file_private(&paths.profile_path, &merged)?;
     write_meta(&paths.meta_path, Some(PROFILE_ID))?;
 
     Ok(())
@@ -1043,6 +1107,22 @@ fn build_gateway_profile(
     }
 
     profile
+}
+
+fn read_profile_for_merge(path: &Path) -> Result<Value, AppError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(error) => return Err(AppError::io(path, error)),
+    };
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|error| AppError::json(path, error))?;
+    if !value.is_object() {
+        return Err(AppError::Config(
+            "现有 Claude Desktop profile 不是对象，未覆盖".into(),
+        ));
+    }
+    Ok(value)
 }
 
 fn read_json_or_empty(path: &Path) -> Result<Value, AppError> {
@@ -1246,39 +1326,14 @@ fn windows_local_app_data_dir() -> PathBuf {
         .unwrap_or_else(|| get_home_dir().join("AppData").join("Local"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_paths_from_local_app_data(local_app_data: &Path) -> ClaudeDesktopPaths {
-    let normal_dir = pick_windows_claude_dir(local_app_data, false)
-        .unwrap_or_else(|| local_app_data.join("Claude"));
-    let threep_dir = pick_windows_claude_dir(local_app_data, true)
-        .unwrap_or_else(|| local_app_data.join("Claude-3p"));
-    paths_from_dirs(normal_dir, threep_dir)
-}
-
-#[cfg(windows)]
-fn pick_windows_claude_dir(local_app_data: &Path, threep: bool) -> Option<PathBuf> {
-    let exact_name = if threep { "Claude-3p" } else { "Claude" };
-    let exact = local_app_data.join(exact_name);
-    if exact.exists() {
-        return Some(exact);
-    }
-
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(local_app_data)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-                return false;
-            };
-            let starts = name.starts_with("Claude");
-            let is_threep = name.contains("-3p");
-            starts && is_threep == threep
-        })
-        .collect();
-    candidates.sort();
-    candidates.into_iter().next()
+    // Similar directory names are not evidence of a Desktop installation.
+    // Use the verified canonical locations for both existing and first installs.
+    paths_from_dirs(
+        local_app_data.join("Claude"),
+        local_app_data.join("Claude-3p"),
+    )
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -1327,6 +1382,47 @@ mod tests {
     use crate::provider::{ClaudeDesktopModelRoute, ProviderMeta};
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn windows_desktop_paths_ignore_unverified_neighbor_directory_names() {
+        let temp = TempDir::new().unwrap();
+        for name in ["ClaudeCode", "Claude-backup", "Claude-3p-backup"] {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let expected = paths_from_dirs(temp.path().join("Claude"), temp.path().join("Claude-3p"));
+        assert_eq!(
+            configuration_paths(&windows_paths_from_local_app_data(temp.path())),
+            configuration_paths(&expected)
+        );
+        // A file occupying the canonical directory must fail on write, never
+        // redirect configuration into a similarly named neighboring directory.
+        fs::write(temp.path().join("Claude"), b"blocked canonical directory").unwrap();
+        fs::write(
+            temp.path().join("Claude-3p"),
+            b"blocked canonical directory",
+        )
+        .unwrap();
+        let actual = windows_paths_from_local_app_data(temp.path());
+        assert_eq!(configuration_paths(&actual), configuration_paths(&expected));
+        assert!(apply_provider_to_paths(&test_db(), &direct_provider("fixture"), &actual).is_err());
+    }
+
+    #[test]
+    fn workspace_snapshots_cover_actual_platform_configuration_files() {
+        let paths = paths_from_dirs(
+            PathBuf::from("local-app-data/Claude"),
+            PathBuf::from("local-app-data/Claude-3p"),
+        );
+        assert_eq!(
+            configuration_paths(&paths),
+            vec![
+                paths.normal_config_path.clone(),
+                paths.threep_config_path.clone(),
+                paths.profile_path.clone(),
+                paths.meta_path.clone(),
+            ]
+        );
+    }
 
     fn test_paths(home: &Path) -> ClaudeDesktopPaths {
         paths_from_dirs(
@@ -1517,6 +1613,121 @@ mod tests {
             .expect("entries")
             .iter()
             .any(|entry| entry["id"] == json!(PROFILE_ID) && entry["name"] == json!(PROFILE_NAME)));
+    }
+
+    #[test]
+    fn desktop_profile_merge_rejects_non_objects_without_changing_any_file() {
+        for raw in [
+            "[ {\"preserve\": true} ]\n",
+            "null\n",
+            "true",
+            "17",
+            "\"existing\"",
+            "invalid-json",
+        ] {
+            let temp = TempDir::new().unwrap();
+            let paths = test_paths(temp.path());
+            let db = test_db();
+            for path in configuration_paths(&paths) {
+                write_json_file(&path, &json!({"existing":{"keep":true}})).unwrap();
+            }
+            fs::write(&paths.profile_path, raw).unwrap();
+            let before = configuration_paths(&paths)
+                .into_iter()
+                .map(|path| {
+                    let bytes = fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                apply_provider_to_paths(&db, &direct_provider("fixture"), &paths).is_err(),
+                "existing non-object profile must be rejected: {raw:?}"
+            );
+            for (path, bytes) in before {
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    bytes,
+                    "modified {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn desktop_profile_merge_rejects_unreadable_profile_without_changing_other_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let db = test_db();
+        for path in configuration_paths(&paths) {
+            write_json_file(&path, &json!({"permissions":{"allow":[]},"preserve":true})).unwrap();
+        }
+        let before = configuration_paths(&paths)
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+        let original = fs::metadata(&paths.profile_path).unwrap().permissions();
+        fs::set_permissions(&paths.profile_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = apply_provider_to_paths(&db, &direct_provider("fixture"), &paths);
+        fs::set_permissions(&paths.profile_path, original).unwrap();
+        assert!(
+            result.is_err(),
+            "unreadable profile must never be treated as absent"
+        );
+        for (path, bytes) in before {
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                bytes,
+                "modified {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn model_switch_preserves_non_routing_desktop_configuration() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let db = test_db();
+        let unrelated = json!({"mcpServers":{"local":{"command":"fixture","args":["a"]}},"permissions":{"allow":["read"]},"custom":{"nested":true}});
+        write_json_file(&paths.normal_config_path, &unrelated).unwrap();
+        write_json_file(&paths.threep_config_path, &unrelated).unwrap();
+        let mut existing = unrelated.clone();
+        existing["coworkEgressAllowedHosts"] = json!(["internal.example"]);
+        existing["disableDeploymentModeChooser"] = json!(false);
+        existing["inferenceModels"] = json!(["obsolete-model"]);
+        write_json_file(&paths.profile_path, &existing).unwrap();
+        apply_provider_to_paths(&db, &direct_provider("first"), &paths).unwrap();
+        apply_provider_to_paths(&db, &direct_provider("second"), &paths).unwrap();
+        for path in [
+            &paths.normal_config_path,
+            &paths.threep_config_path,
+            &paths.profile_path,
+        ] {
+            let actual: Value = read_json_file(path).unwrap();
+            for (key, value) in unrelated.as_object().unwrap() {
+                assert_eq!(&actual[key], value, "lost {key} in {}", path.display());
+            }
+        }
+        let profile: Value = read_json_file(&paths.profile_path).unwrap();
+        assert_eq!(
+            profile["coworkEgressAllowedHosts"],
+            json!(["internal.example"])
+        );
+        assert_eq!(profile["disableDeploymentModeChooser"], json!(false));
+        assert_eq!(
+            profile["inferenceGatewayBaseUrl"],
+            json!("https://gateway.example.com")
+        );
+        assert!(
+            profile.get("inferenceModels").is_none(),
+            "stale model list must not survive"
+        );
     }
 
     #[test]

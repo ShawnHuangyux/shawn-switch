@@ -72,7 +72,10 @@ export function ThemeProvider({
   }, [theme]);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
       return;
     }
 
@@ -151,4 +154,8 @@ export function useTheme() {
     throw new Error("useTheme must be used within a ThemeProvider");
   }
   return context;
+}
+
+export function useOptionalTheme() {
+  return useContext(ThemeProviderContext);
 }

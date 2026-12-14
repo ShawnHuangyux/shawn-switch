@@ -20,6 +20,14 @@ pub async fn get_settings() -> Result<crate::settings::AppSettings, String> {
     Ok(crate::settings::get_settings_for_frontend())
 }
 
+#[tauri::command]
+pub async fn set_window_preference(
+    field: crate::settings::WindowPreference,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::settings::set_window_preference(field, enabled).map_err(|e| e.to_string())
+}
+
 /// 保存设置
 #[tauri::command]
 pub async fn save_settings(

@@ -18,7 +18,9 @@ mod proxy;
 mod settings;
 mod stream_check;
 mod sync_support;
+mod workspace;
 mod xai_oauth;
+pub use workspace::*;
 
 pub use auth::*;
 pub use codex_oauth::*;

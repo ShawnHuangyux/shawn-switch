@@ -11,6 +11,7 @@ use super::{
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
     model_fallback::{FailureScope, ModelBreakerRegistry, RouteAttemptLimits, RouteAttemptPlanner},
+    model_latency::{ModelLatencyOutcome, ModelLatencyPermit, ModelLatencyPolicy},
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore, get_adapter,
@@ -41,6 +42,147 @@ use tokio::sync::RwLock;
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
 
 const MAX_PRIME_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+#[path = "model_latency_forward_tests.rs"]
+mod latency_routing_tests;
+
+#[cfg(test)]
+#[path = "model_latency_review_tests.rs"]
+mod latency_review_tests;
+
+#[cfg(test)]
+#[path = "route_evidence_http_tests.rs"]
+mod route_evidence_http_tests;
+
+#[path = "request_evidence.rs"]
+mod request_evidence;
+use super::model_latency::LatencyDenial;
+use super::model_observations::Cause;
+use request_evidence::RequestEvidence;
+
+struct LatencyAttempt {
+    permit: ModelLatencyPermit,
+    identity: String,
+    started: Option<tokio::time::Instant>,
+    hard_limit: std::time::Duration,
+}
+
+impl LatencyAttempt {
+    fn begin_wire(
+        &mut self,
+        deadline: &mut Option<tokio::sync::oneshot::Sender<std::time::Duration>>,
+    ) {
+        let started = *self.started.get_or_insert_with(tokio::time::Instant::now);
+        if let Some(deadline) = deadline.take() {
+            let _ = deadline.send(self.hard_limit.saturating_sub(started.elapsed()));
+        }
+    }
+}
+
+struct AttemptDeadlines<'a> {
+    evidence: Option<&'a mut RequestEvidence>,
+    denial: Option<LatencyDenial>,
+    wire: Option<tokio::sync::oneshot::Sender<std::time::Duration>>,
+    model_legacy: Option<tokio::sync::oneshot::Sender<std::time::Duration>>,
+    configured_started: tokio::time::Instant,
+}
+
+struct RouteAttemptContext<'a> {
+    evidence: Option<&'a mut RequestEvidence>,
+    started: tokio::time::Instant,
+    latency: Option<LatencyAttempt>,
+}
+
+impl RouteAttemptContext<'_> {
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            latency: None,
+            evidence: None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PreparationBarrier {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+fn is_reasoning_request(body: &Value) -> bool {
+    body.pointer("/reasoning/effort")
+        .or_else(|| body.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .is_some_and(|effort| !matches!(effort, "none" | "minimal" | "low" | ""))
+        || body
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
+}
+
+fn latency_route_key(
+    provider: &Provider,
+    ladder: &crate::provider::ModelFallbackPolicy,
+    app: &str,
+    model: &str,
+    body: &Value,
+    streaming: bool,
+    endpoint: &str,
+) -> String {
+    format!(
+        "{}\0{}",
+        latency_route_identity(provider, ladder, app, model, streaming, endpoint),
+        is_reasoning_request(body)
+    )
+}
+
+fn latency_route_identity(
+    provider: &Provider,
+    ladder: &crate::provider::ModelFallbackPolicy,
+    app: &str,
+    model: &str,
+    streaming: bool,
+    endpoint: &str,
+) -> String {
+    use std::hash::{Hash, Hasher};
+    // Configuration is hashed; endpoint queries and authentication material are
+    // never retained in route keys or emitted in logs.
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for value in [
+        provider.settings_config.clone(),
+        serde_json::to_value(&provider.meta).unwrap_or(Value::Null),
+        serde_json::to_value(ladder).unwrap_or(Value::Null),
+    ] {
+        super::json_canonical::canonical_json_string(&value).hash(&mut hash);
+    }
+    let mut operation = split_endpoint_and_query(endpoint).0.trim_matches('/');
+    while let Some(path) = operation.strip_prefix("v1/") {
+        operation = path;
+    }
+    format!(
+        "{app}\0{}\0{:x}\0{model}\0{streaming}\0{operation}",
+        provider.id,
+        hash.finish()
+    )
+}
+
+async fn with_latency_deadline<T>(
+    attempt: impl std::future::Future<Output = Result<T, ProxyError>>,
+    deadline: tokio::sync::oneshot::Receiver<std::time::Duration>,
+) -> Result<T, ProxyError> {
+    tokio::pin!(attempt);
+    tokio::select! {
+        result = &mut attempt => result,
+        budget = deadline => match budget {
+            Ok(budget) => tokio::time::timeout(budget, attempt).await.unwrap_or_else(|_| {
+                Err(ProxyError::Timeout("模型有效响应等待超过内部延迟预算".into()))
+            }),
+            Err(_) => attempt.await,
+        }
+    }
+}
 
 /// 该 Provider 在本次请求里是否真的会走模型降级：既要它自己参与，也要 app 级
 /// 全局阶梯确实配了可用的降级候选。
@@ -100,6 +242,9 @@ fn validate_codex_official_authorization(
 
 enum RectifierFailureOutcome {
     Provider,
+    ModelUnavailable {
+        outbound_model: Option<String>,
+    },
     Model {
         error: ProxyError,
         outbound_model: Option<String>,
@@ -227,6 +372,8 @@ pub struct RequestForwarder {
     model_fallback_ladder: crate::provider::ModelFallbackPolicy,
     /// Whether timeout failures advance through the model chain.
     timeout_triggers_model_fallback: bool,
+    #[cfg(test)]
+    pre_auth_barrier: Option<Arc<PreparationBarrier>>,
 }
 
 impl RequestForwarder {
@@ -322,6 +469,8 @@ impl RequestForwarder {
             model_fallback_ladder,
             timeout_triggers_model_fallback,
             auto_failover_enabled,
+            #[cfg(test)]
+            pre_auth_barrier: None,
         }
     }
 
@@ -426,6 +575,12 @@ impl RequestForwarder {
         last_error: &mut Option<ProxyError>,
         last_provider: &mut Option<Provider>,
     ) -> RectifierFailureOutcome {
+        if matches!(
+            retry_err,
+            ProxyError::ModelCircuitOpen(_) | ProxyError::ModelLatencyDeferred(_)
+        ) {
+            return RectifierFailureOutcome::ModelUnavailable { outbound_model };
+        }
         let scope = self.classify_failure_scope(&retry_err, provider);
         if scope == FailureScope::Model {
             return RectifierFailureOutcome::Model {
@@ -495,6 +650,12 @@ impl RequestForwarder {
         error: &ProxyError,
         model_permit: &mut Option<(String, bool)>,
     ) {
+        // Slowness is tracked independently; it is not evidence that a model is unavailable.
+        if matches!(error, ProxyError::Timeout(_)) {
+            self.release_model_permit(provider, app_type, model_permit)
+                .await;
+            return;
+        }
         let Some(model_id) = outbound_model else {
             self.release_model_permit(provider, app_type, model_permit)
                 .await;
@@ -510,9 +671,6 @@ impl RequestForwarder {
             }
             None => false,
         };
-        self.model_breakers
-            .remember_primary_model(&provider.id, app_type, model_id)
-            .await;
         self.model_breakers
             .record_failure(&provider.id, app_type, model_id, used, &error.to_string())
             .await;
@@ -532,15 +690,22 @@ impl RequestForwarder {
         used_half_open_permit: bool,
         model_permit: Option<(&str, bool)>,
         success: AttemptSuccess,
+        fallback_from_model: Option<&str>,
     ) -> ForwardResult {
+        // All success paths, including rectifier retries, report the actual model.
+        if let Some(from_model) = fallback_from_model {
+            self.notify_model_fallback_applied(
+                app_type_str,
+                provider,
+                Some(from_model),
+                success.outbound_model.as_deref(),
+            );
+        }
         // 成功：普通闭合熔断状态异步记录，避免阻塞流式首包返回；
         // HalfOpen 探测仍同步等待，保证 permit 与熔断状态及时释放。
         self.record_success_result(&provider.id, app_type_str, used_half_open_permit)
             .await;
         if let Some(model_id) = success.outbound_model.as_deref() {
-            self.model_breakers
-                .remember_primary_model(&provider.id, app_type_str, model_id)
-                .await;
             let model_half_open = match model_permit {
                 Some((permitted_model, used)) if permitted_model == model_id => used,
                 Some((permitted_model, used)) => {
@@ -658,11 +823,20 @@ impl RequestForwarder {
             s.total_requests = s.total_requests.saturating_add(1);
             s.last_request_at = Some(chrono::Utc::now().to_rfc3339());
         }
+        let mut evidence = RequestEvidence::new();
         let result = self
             .forward_with_retry_inner(
-                app_type, method, endpoint, body, headers, extensions, providers,
+                app_type,
+                method,
+                endpoint,
+                body,
+                headers,
+                extensions,
+                providers,
+                &mut evidence,
             )
             .await;
+        evidence.finish(result.is_ok(), false);
         // 把 guard 注入到 Ok 结果，让它随响应一起流转到 response_processor，
         // 在流式 body 的 future 内才真正 drop。
         // Err 路径：guard 在函数 scope 内随返回值落地时自动 drop。
@@ -691,6 +865,7 @@ impl RequestForwarder {
         headers: axum::http::HeaderMap,
         extensions: Extensions,
         providers: Vec<Provider>,
+        evidence: &mut RequestEvidence,
     ) -> Result<ForwardResult, ForwardError> {
         // 获取适配器
         let adapter = get_adapter(app_type).ok_or_else(|| ForwardError {
@@ -727,6 +902,13 @@ impl RequestForwarder {
 
         while let Some(attempt) = planner.next_attempt() {
             let provider = &providers[attempt.provider_index];
+            evidence.select(
+                app_type_str,
+                provider,
+                &self.model_fallback_ladder,
+                attempt.model_priority,
+                planner.ladder_primary(),
+            );
             // 整流器重试标记属于单个 RouteAttempt；每个候选模型都有一次修复机会。
             let mut rectifier_retried = false;
             let mut budget_rectifier_retried = false;
@@ -753,6 +935,10 @@ impl RequestForwarder {
                     (permit.allowed, permit.used_half_open_permit)
                 };
                 if !permit.0 {
+                    evidence.skipped(
+                        attempt.model_override.as_deref(),
+                        Cause::ProviderUnavailable,
+                    );
                     planner.discard_current_attempt();
                     continue;
                 }
@@ -760,27 +946,11 @@ impl RequestForwarder {
                 permit.1
             };
 
-            // fallback 模型 ID 在发送前已知；primary 在首轮学到真实出站 ID 后，
-            // 后续请求同样必须先过模型 breaker。
+            // The permit belongs to this route attempt and is acquired only after
+            // transformations have resolved its actual outbound model.
             let mut model_permit: Option<(String, bool)> = None;
-            let breaker_model = if let Some(model_id) = attempt.model_override.as_deref() {
-                Some(model_id.to_string())
-            } else {
-                self.model_breakers
-                    .known_primary_model(&provider.id, app_type_str)
-                    .await
-            };
-            if let Some(model_id) = breaker_model.as_deref() {
-                let permit = self
-                    .model_breakers
-                    .allow(&provider.id, app_type_str, model_id)
-                    .await;
-                if !permit.allowed {
-                    planner.discard_current_model_attempt();
-                    continue;
-                }
-                model_permit = Some((model_id.to_string(), permit.used_half_open_permit));
-            }
+            let mut route_context = RouteAttemptContext::new();
+            route_context.evidence = Some(evidence);
 
             // PRE-SEND 优化器：每个 provider 独立决定是否优化
             // clone body 以避免 Bedrock 优化字段泄漏到非 Bedrock provider（failover 场景）
@@ -815,7 +985,7 @@ impl RequestForwarder {
 
             // 转发请求（每个 Provider 只尝试一次，重试由客户端控制）
             match self
-                .forward(
+                .forward_in_route(
                     app_type,
                     &method,
                     provider,
@@ -825,20 +995,13 @@ impl RequestForwarder {
                     &extensions,
                     adapter.as_ref(),
                     attempt.model_override.as_deref(),
+                    &mut model_permit,
+                    &mut route_context,
+                    planner.remaining_budget(),
                 )
                 .await
             {
                 Ok(success) => {
-                    // 降级成功意味着用户拿到的是一个更差的模型的回答。事后的健康度
-                    // 面板不够——必须当场告诉他。
-                    if attempt.model_priority > 0 {
-                        self.notify_model_fallback_applied(
-                            app_type_str,
-                            provider,
-                            planner.ladder_primary(),
-                            attempt.model_override.as_deref(),
-                        );
-                    }
                     return Ok(self
                         .finalize_success(
                             provider,
@@ -848,6 +1011,9 @@ impl RequestForwarder {
                                 .as_ref()
                                 .map(|(model, used)| (model.as_str(), *used)),
                             success,
+                            (attempt.model_priority > 0)
+                                .then(|| planner.ladder_primary())
+                                .flatten(),
                         )
                         .await);
                 }
@@ -855,6 +1021,27 @@ impl RequestForwarder {
                     error: e,
                     outbound_model,
                 }) => {
+                    if matches!(
+                        e,
+                        ProxyError::ModelCircuitOpen(_) | ProxyError::ModelLatencyDeferred(_)
+                    ) {
+                        self.release_model_permit(provider, app_type_str, &mut model_permit)
+                            .await;
+                        self.router
+                            .release_permit_neutral(
+                                &provider.id,
+                                app_type_str,
+                                used_half_open_permit,
+                            )
+                            .await;
+                        provider_permit = None;
+                        attempted_providers = attempted_providers.saturating_sub(1);
+                        planner.discard_current_model_attempt(outbound_model.as_deref());
+                        last_error = Some(e);
+                        last_provider = Some(provider.clone());
+                        continue;
+                    }
+
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
                     let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
                     let is_anthropic_provider = matches!(
@@ -889,7 +1076,7 @@ impl RequestForwarder {
                             );
 
                             match self
-                                .forward(
+                                .forward_in_route(
                                     app_type,
                                     &method,
                                     provider,
@@ -899,6 +1086,9 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     attempt.model_override.as_deref(),
+                                    &mut model_permit,
+                                    &mut route_context,
+                                    planner.remaining_budget(),
                                 )
                                 .await
                             {
@@ -915,6 +1105,9 @@ impl RequestForwarder {
                                                 .as_ref()
                                                 .map(|(model, used)| (model.as_str(), *used)),
                                             success,
+                                            (attempt.model_priority > 0)
+                                                .then(|| planner.ladder_primary())
+                                                .flatten(),
                                         )
                                         .await);
                                 }
@@ -956,6 +1149,28 @@ impl RequestForwarder {
                                             .await;
                                             planner.record_failure(FailureScope::Provider, None);
                                             provider_permit = None;
+                                        }
+                                        RectifierFailureOutcome::ModelUnavailable {
+                                            outbound_model,
+                                        } => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
+                                            self.router
+                                                .release_permit_neutral(
+                                                    &provider.id,
+                                                    app_type_str,
+                                                    used_half_open_permit,
+                                                )
+                                                .await;
+                                            provider_permit = None;
+                                            planner.record_failure(
+                                                FailureScope::Model,
+                                                outbound_model.as_deref(),
+                                            );
                                         }
                                         RectifierFailureOutcome::Model {
                                             error,
@@ -1032,7 +1247,7 @@ impl RequestForwarder {
 
                                 // 使用同一供应商重试（不计入熔断器）
                                 match self
-                                    .forward(
+                                    .forward_in_route(
                                         app_type,
                                         &method,
                                         provider,
@@ -1042,6 +1257,9 @@ impl RequestForwarder {
                                         &extensions,
                                         adapter.as_ref(),
                                         attempt.model_override.as_deref(),
+                                        &mut model_permit,
+                                        &mut route_context,
+                                        planner.remaining_budget(),
                                     )
                                     .await
                                 {
@@ -1056,6 +1274,9 @@ impl RequestForwarder {
                                                     .as_ref()
                                                     .map(|(model, used)| (model.as_str(), *used)),
                                                 success,
+                                                (attempt.model_priority > 0)
+                                                    .then(|| planner.ladder_primary())
+                                                    .flatten(),
                                             )
                                             .await);
                                     }
@@ -1098,6 +1319,28 @@ impl RequestForwarder {
                                                 planner
                                                     .record_failure(FailureScope::Provider, None);
                                                 provider_permit = None;
+                                            }
+                                            RectifierFailureOutcome::ModelUnavailable {
+                                                outbound_model,
+                                            } => {
+                                                self.release_model_permit(
+                                                    provider,
+                                                    app_type_str,
+                                                    &mut model_permit,
+                                                )
+                                                .await;
+                                                self.router
+                                                    .release_permit_neutral(
+                                                        &provider.id,
+                                                        app_type_str,
+                                                        used_half_open_permit,
+                                                    )
+                                                    .await;
+                                                provider_permit = None;
+                                                planner.record_failure(
+                                                    FailureScope::Model,
+                                                    outbound_model.as_deref(),
+                                                );
                                             }
                                             RectifierFailureOutcome::Model {
                                                 error,
@@ -1186,7 +1429,7 @@ impl RequestForwarder {
 
                             // 使用同一供应商重试（不计入熔断器）
                             match self
-                                .forward(
+                                .forward_in_route(
                                     app_type,
                                     &method,
                                     provider,
@@ -1196,6 +1439,9 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     attempt.model_override.as_deref(),
+                                    &mut model_permit,
+                                    &mut route_context,
+                                    planner.remaining_budget(),
                                 )
                                 .await
                             {
@@ -1210,6 +1456,9 @@ impl RequestForwarder {
                                                 .as_ref()
                                                 .map(|(model, used)| (model.as_str(), *used)),
                                             success,
+                                            (attempt.model_priority > 0)
+                                                .then(|| planner.ladder_primary())
+                                                .flatten(),
                                         )
                                         .await);
                                 }
@@ -1251,6 +1500,28 @@ impl RequestForwarder {
                                             .await;
                                             planner.record_failure(FailureScope::Provider, None);
                                             provider_permit = None;
+                                        }
+                                        RectifierFailureOutcome::ModelUnavailable {
+                                            outbound_model,
+                                        } => {
+                                            self.release_model_permit(
+                                                provider,
+                                                app_type_str,
+                                                &mut model_permit,
+                                            )
+                                            .await;
+                                            self.router
+                                                .release_permit_neutral(
+                                                    &provider.id,
+                                                    app_type_str,
+                                                    used_half_open_permit,
+                                                )
+                                                .await;
+                                            provider_permit = None;
+                                            planner.record_failure(
+                                                FailureScope::Model,
+                                                outbound_model.as_deref(),
+                                            );
                                         }
                                         RectifierFailureOutcome::Model {
                                             error,
@@ -1375,6 +1646,7 @@ impl RequestForwarder {
             }
         }
 
+        evidence.stop = evidence.stop.or(planner.stop_reason());
         if let Some((provider_index, used)) = provider_permit.take() {
             let provider = &providers[provider_index];
             self.router
@@ -1383,19 +1655,24 @@ impl RequestForwarder {
         }
 
         if attempted_providers == 0 {
+            let error = if matches!(last_error, Some(ProxyError::ModelLatencyDeferred(_))) {
+                ProxyError::ModelLatencyDeferred("所有候选模型正在冷却或试用中，请稍后重试".into())
+            } else {
+                ProxyError::NoAvailableProvider
+            };
             // providers 列表非空，但全部被熔断器拒绝（典型：HalfOpen 探测名额被占用）
             {
                 let mut status = self.status.write().await;
                 status.failed_requests += 1;
-                status.last_error = Some("所有供应商暂时不可用（熔断器限制）".to_string());
+                status.last_error = Some(error.to_string());
                 if status.total_requests > 0 {
                     status.success_rate =
                         (status.success_requests as f32 / status.total_requests as f32) * 100.0;
                 }
             }
             return Err(ForwardError {
-                error: ProxyError::NoAvailableProvider,
-                provider: None,
+                error,
+                provider: last_provider,
             });
         }
 
@@ -1426,6 +1703,7 @@ impl RequestForwarder {
     ///
     /// 无论成功还是失败，都带回本次实际发往上游的模型名（所有映射/改写之后）。
     /// 失败时该值为 `None` 说明请求在模型解析之前就失败了。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
@@ -1438,26 +1716,201 @@ impl RequestForwarder {
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
         model_override: Option<&str>,
+        model_permit: &mut Option<(String, bool)>,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> Result<AttemptSuccess, AttemptFailure> {
+        let mut context = RouteAttemptContext::new();
+        self.forward_in_route(
+            app_type,
+            method,
+            provider,
+            endpoint,
+            body,
+            headers,
+            extensions,
+            adapter,
+            model_override,
+            model_permit,
+            &mut context,
+            remaining_budget,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_in_route(
+        &self,
+        app_type: &AppType,
+        method: &http::Method,
+        provider: &Provider,
+        endpoint: &str,
+        body: &Value,
+        headers: &axum::http::HeaderMap,
+        extensions: &Extensions,
+        adapter: &dyn ProviderAdapter,
+        model_override: Option<&str>,
+        model_permit: &mut Option<(String, bool)>,
+        route_context: &mut RouteAttemptContext<'_>,
+        remaining_budget: Option<std::time::Duration>,
     ) -> Result<AttemptSuccess, AttemptFailure> {
         // 出站模型名在 forward_inner 内部才能定稿（要等模型映射 / [1m] 剥离 /
         // Copilot 归一化 / 格式转换全部走完）。用 slot 承接，使失败路径也能把它
         // 带回调用方 —— `?` 提前返回的错误同样能保留已解析出的值。
         let mut outbound_model = None;
-        match self
-            .forward_inner(
-                app_type,
-                method,
-                provider,
-                endpoint,
-                body,
-                headers,
-                extensions,
-                adapter,
-                model_override,
-                &mut outbound_model,
-            )
-            .await
+        let attempt_started = std::time::Instant::now();
+        let context_started = route_context.started;
+        let latency_attempt = &mut route_context.latency;
+        let (latency_deadline_tx, latency_deadline_rx) = tokio::sync::oneshot::channel();
+        let (model_legacy_tx, model_legacy_rx) = tokio::sync::oneshot::channel();
+        let mut deadlines = AttemptDeadlines {
+            evidence: route_context.evidence.as_deref_mut(),
+            denial: None,
+            wire: Some(latency_deadline_tx),
+            model_legacy: Some(model_legacy_tx),
+            configured_started: context_started,
+        };
+        // A replay already owns a running wire budget; preparation cannot restart it.
+        if let Some(latency) = latency_attempt
+            .as_mut()
+            .filter(|latency| latency.started.is_some())
         {
+            latency.begin_wire(&mut deadlines.wire);
+        }
+        let compatibility_enabled = matches!(app_type, AppType::Codex | AppType::Hermes)
+            && crate::services::workspace::is_workspace_provider(provider)
+            && super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
+        let attempts = async {
+            let result = self
+                .forward_inner(
+                    app_type,
+                    method,
+                    provider,
+                    endpoint,
+                    body,
+                    headers,
+                    extensions,
+                    adapter,
+                    model_override,
+                    &mut outbound_model,
+                    model_permit,
+                    latency_attempt,
+                    &mut deadlines,
+                )
+                .await;
+            let retry = if compatibility_enabled {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| rectify_codex_chat_token_parameter(body, error))
+            } else {
+                None
+            };
+            if let Some(retry_body) = retry {
+                if let Some(evidence) = deadlines.evidence.as_deref_mut() {
+                    evidence.complete_attempt(
+                        outbound_model.as_deref(),
+                        result.as_ref().err(),
+                        deadlines.denial.take(),
+                        false,
+                    );
+                }
+                // One deterministic repair within the same model/provider
+                // attempt. Never log the error body or credential-bearing data.
+                self.forward_inner(
+                    app_type,
+                    method,
+                    provider,
+                    endpoint,
+                    &retry_body,
+                    headers,
+                    extensions,
+                    adapter,
+                    model_override,
+                    &mut outbound_model,
+                    model_permit,
+                    latency_attempt,
+                    &mut deadlines,
+                )
+                .await
+            } else {
+                result
+            }
+        };
+        // Headers, body priming, semantic/JSON validation and any compatibility
+        // repair share one deadline. A gateway can answer stream:true with JSON
+        // and then stop halfway through it; seeing its first bytes is insufficient.
+        // Model-only legacy timeouts are armed after the final outbound chain is
+        // known. Auto-failover retains its original whole-attempt timeout.
+        let configured_budget = if !(self.auto_failover_enabled || compatibility_enabled) {
+            std::time::Duration::ZERO
+        } else if is_streaming_request(endpoint, body, headers) {
+            self.effective_first_byte_timeout(app_type, provider)
+        } else {
+            self.non_streaming_timeout
+        };
+        let budget = (!configured_budget.is_zero())
+            .then_some(configured_budget.saturating_sub(context_started.elapsed()))
+            .or_else(|| {
+                compatibility_enabled.then_some(
+                    std::time::Duration::from_secs(600).saturating_sub(context_started.elapsed()),
+                )
+            });
+        let budget = match (budget, remaining_budget) {
+            (Some(attempt), Some(remaining)) => Some(attempt.min(remaining)),
+            (attempt, remaining) => attempt.or(remaining),
+        };
+        let attempts = with_latency_deadline(
+            with_latency_deadline(attempts, model_legacy_rx),
+            latency_deadline_rx,
+        );
+        let mut total_deadline_fired = false;
+        let result = if let Some(budget) = budget {
+            tokio::time::timeout(budget, attempts)
+                .await
+                .unwrap_or_else(|_| {
+                    total_deadline_fired = remaining_budget == Some(budget);
+                    Err(ProxyError::Timeout(format!(
+                        "上游请求及响应开始校验超时: {}ms",
+                        budget.as_millis()
+                    )))
+                })
+        } else {
+            attempts.await
+        };
+        let budget_expired = total_deadline_fired
+            || (matches!(result, Err(ProxyError::Timeout(_)))
+                && remaining_budget.is_some_and(|budget| attempt_started.elapsed() >= budget));
+        if let Some(evidence) = deadlines.evidence.as_deref_mut() {
+            evidence.complete_attempt(
+                outbound_model.as_deref(),
+                result.as_ref().err(),
+                deadlines.denial,
+                budget_expired,
+            );
+        }
+        // Recoverable request errors retain the identity-bound lease for an
+        // in-route rectifier. All other exits drop it neutrally through RAII.
+        if result.is_ok() || matches!(result, Err(ProxyError::Timeout(_))) {
+            if let Some(latency) = latency_attempt.take() {
+                let outcome = match (&result, latency.started) {
+                    (_, None) => ModelLatencyOutcome::Neutral,
+                    (Ok(_), Some(started)) => ModelLatencyOutcome::Success(started.elapsed()),
+                    (Err(ProxyError::Timeout(_)), _) if budget_expired => {
+                        ModelLatencyOutcome::Neutral
+                    }
+                    (Err(ProxyError::Timeout(_)), _) => ModelLatencyOutcome::Timeout,
+                    _ => ModelLatencyOutcome::Neutral,
+                };
+                if let Some(transition) = latency.permit.complete(outcome) {
+                    if let (Some(evidence), Some(model)) =
+                        (deadlines.evidence.as_deref(), outbound_model.as_deref())
+                    {
+                        evidence.transition(model, transition);
+                    }
+                }
+            }
+        }
+        match result {
             Ok((response, claude_api_format)) => Ok(AttemptSuccess {
                 response,
                 claude_api_format,
@@ -1483,6 +1936,9 @@ impl RequestForwarder {
         adapter: &dyn ProviderAdapter,
         model_override: Option<&str>,
         outbound_model: &mut Option<String>,
+        model_permit: &mut Option<(String, bool)>,
+        latency_attempt: &mut Option<LatencyAttempt>,
+        deadlines: &mut AttemptDeadlines<'_>,
     ) -> Result<(ProxyResponse, Option<String>), ProxyError> {
         // 使用适配器提取 base_url
         let mut base_url = adapter.extract_base_url(provider)?;
@@ -1506,9 +1962,15 @@ impl RequestForwarder {
         // Codex upstream conversion mode — computed early because the [1m]-suffix strip
         // below must be skipped on the Anthropic path (the marker has to survive to
         // catalog matching and to the transform's own strip+beta detection).
-        let codex_responses_to_chat = matches!(app_type, AppType::Codex | AppType::GrokBuild)
-            && super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
-        let codex_responses_to_anthropic = matches!(app_type, AppType::Codex | AppType::GrokBuild)
+        let codex_responses_to_chat =
+            matches!(
+                app_type,
+                AppType::Codex | AppType::GrokBuild | AppType::Hermes
+            ) && super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
+        let codex_responses_to_anthropic = matches!(
+            app_type,
+            AppType::Codex | AppType::GrokBuild | AppType::Hermes
+        )
             && super::providers::should_convert_codex_responses_to_anthropic(provider, endpoint);
         let codex_official_auth_passthrough = matches!(app_type, AppType::Codex)
             && super::providers::is_codex_official_provider(provider);
@@ -1532,10 +1994,27 @@ impl RequestForwarder {
         // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
         let mut mapped_body = normalize_thinking_type(mapped_body);
 
-        // Grok Build exposes a stable client-side model profile in config.toml.
-        // Route requests to the provider's real upstream model before applying
-        // the optional Responses -> Chat/Anthropic bridge.
-        if matches!(app_type, AppType::GrokBuild) {
+        // Workspace's standard mode is the already-validated request without
+        // reasoning overrides. Compatible gateways may reject even
+        // reasoning.effort=none or a converted thinking=disabled field.
+        if matches!(app_type, AppType::Codex)
+            && crate::services::workspace::is_workspace_provider(provider)
+            && mapped_body
+                .pointer("/reasoning/effort")
+                .and_then(Value::as_str)
+                == Some("none")
+        {
+            mapped_body.as_object_mut().unwrap().remove("reasoning");
+        }
+
+        // Workspace Codex bindings own the upstream model even when the desktop
+        // restores an old session's model. Resolve it before every wire path,
+        // including native Responses, and before fallback overrides. Advanced
+        // Codex providers retain their existing catalog-selection semantics.
+        if matches!(app_type, AppType::GrokBuild)
+            || (matches!(app_type, AppType::Codex | AppType::Hermes)
+                && crate::services::workspace::is_workspace_provider(provider))
+        {
             super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
         }
 
@@ -1912,8 +2391,10 @@ impl RequestForwarder {
         // above already unwrap namespaces, so this only fires on the native
         // passthrough. The response handler restores the flat names using a map
         // re-derived from the same request tools.
-        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
-            && !codex_responses_to_chat
+        if matches!(
+            app_type,
+            AppType::Codex | AppType::GrokBuild | AppType::Hermes
+        ) && !codex_responses_to_chat
             && !codex_responses_to_anthropic
             && super::providers::provider_needs_responses_namespace_flatten(provider)
             && super::providers::transform_codex_responses_namespace::flatten_request_namespaces(
@@ -1933,7 +2414,7 @@ impl RequestForwarder {
         // xAI OAuth path, so the prompt-cache prefix stays stable and no other
         // provider is affected. Runs after the flatten above so lifted
         // `namespace` tools survive the tool-type whitelist.
-        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
+        if matches!(app_type, AppType::Codex | AppType::GrokBuild | AppType::Hermes)
             && !codex_responses_to_chat
             && !codex_responses_to_anthropic
             && super::providers::provider_needs_responses_namespace_flatten(provider)
@@ -1947,7 +2428,10 @@ impl RequestForwarder {
             );
         }
 
-        if matches!(app_type, AppType::Codex | AppType::GrokBuild) {
+        if matches!(
+            app_type,
+            AppType::Codex | AppType::GrokBuild | AppType::Hermes
+        ) {
             self.apply_media_prevention(&mut request_body, provider);
         }
 
@@ -1991,6 +2475,129 @@ impl RequestForwarder {
         {
             *outbound_model = Some(m.to_string());
         }
+        if let (Some(evidence), Some(model)) =
+            (deadlines.evidence.as_deref_mut(), outbound_model.as_deref())
+        {
+            evidence.prepared(model);
+        }
+        let usable_model_ladder = self.route_attempt_limits.max_ladder_depth > 0
+            && self.model_fallback_ladder.validate().is_ok()
+            && (model_override.is_some()
+                || outbound_model.as_deref().is_some_and(|model| {
+                    self.model_fallback_ladder
+                        .chain_for(model)
+                        .is_some_and(|chain| !chain.fallback_models.is_empty())
+                }));
+        let model_timeout_eligible = usable_model_ladder
+            && model_fallback_active(app_type, provider, &self.model_fallback_ladder);
+        let compatibility_timeout_enabled = matches!(app_type, AppType::Codex | AppType::Hermes)
+            && crate::services::workspace::is_workspace_provider(provider)
+            && codex_responses_to_chat;
+        let effective_non_streaming_timeout = if self.auto_failover_enabled
+            || model_timeout_eligible
+            || compatibility_timeout_enabled
+        {
+            self.non_streaming_timeout
+        } else {
+            std::time::Duration::ZERO
+        };
+        let effective_first_byte_timeout = if self.auto_failover_enabled || model_timeout_eligible {
+            self.effective_first_byte_timeout(app_type, provider)
+        } else {
+            std::time::Duration::ZERO
+        };
+        if !self.auto_failover_enabled && model_timeout_eligible {
+            let configured = if is_streaming_request(&effective_endpoint, &filtered_body, headers) {
+                effective_first_byte_timeout
+            } else {
+                effective_non_streaming_timeout
+            };
+            if !configured.is_zero() {
+                if let Some(deadline) = deadlines.model_legacy.take() {
+                    let _ = deadline
+                        .send(configured.saturating_sub(deadlines.configured_started.elapsed()));
+                }
+            }
+        }
+        if model_timeout_eligible {
+            if let Some(model_id) = outbound_model.as_deref() {
+                if model_permit.as_ref().map(|(model, _)| model.as_str()) != Some(model_id) {
+                    self.release_model_permit(provider, app_type.as_str(), model_permit)
+                        .await;
+                    let permit = self
+                        .model_breakers
+                        .allow(&provider.id, app_type.as_str(), model_id)
+                        .await;
+                    if !permit.allowed {
+                        return Err(ProxyError::ModelCircuitOpen(model_id.to_string()));
+                    }
+                    *model_permit = Some((model_id.to_string(), permit.used_half_open_permit));
+                }
+            }
+        }
+        if self.timeout_triggers_model_fallback
+            && usable_model_ladder
+            && model_fallback_active(app_type, provider, &self.model_fallback_ladder)
+        {
+            if let Some(model) = outbound_model.as_deref() {
+                let streaming = is_streaming_request(&effective_endpoint, &filtered_body, headers);
+                let identity = latency_route_identity(
+                    provider,
+                    &self.model_fallback_ladder,
+                    app_type.as_str(),
+                    model,
+                    streaming,
+                    &effective_endpoint,
+                );
+                if latency_attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.identity != identity)
+                {
+                    *latency_attempt = None;
+                }
+                if latency_attempt.is_none() {
+                    let policy = ModelLatencyPolicy::for_request(
+                        streaming,
+                        is_reasoning_request(&filtered_body),
+                    );
+                    let key = latency_route_key(
+                        provider,
+                        &self.model_fallback_ladder,
+                        app_type.as_str(),
+                        model,
+                        &filtered_body,
+                        streaming,
+                        &effective_endpoint,
+                    );
+                    let permit =
+                        self.router
+                            .model_latency
+                            .acquire(key, policy)
+                            .map_err(|denial| {
+                                deadlines.denial = Some(denial);
+                                log::debug!(
+                                    "[{}] 跳过近期响应慢的模型: provider={}, model={model}",
+                                    app_type.as_str(),
+                                    provider.id
+                                );
+                                ProxyError::ModelLatencyDeferred(model.into())
+                            })?;
+                    log::debug!(
+                        "[{}] 模型延迟路由准入: model={model}, probe={}",
+                        app_type.as_str(),
+                        permit.is_probe()
+                    );
+                    *latency_attempt = Some(LatencyAttempt {
+                        permit,
+                        identity,
+                        started: None,
+                        hard_limit: policy.hard_limit,
+                    });
+                }
+            }
+        } else {
+            *latency_attempt = None;
+        }
         log_prompt_cache_trace(
             app_type,
             provider,
@@ -2001,7 +2608,6 @@ impl RequestForwarder {
         );
         let request_is_streaming =
             is_streaming_request(&effective_endpoint, &filtered_body, headers);
-        let effective_first_byte_timeout = self.effective_first_byte_timeout(app_type, provider);
         let force_identity_encoding = needs_transform
             || codex_responses_to_chat
             || codex_responses_to_anthropic
@@ -2014,6 +2620,11 @@ impl RequestForwarder {
         // 获取认证头（提前准备，用于内联替换），同时保留仅用于日志脱敏的
         // 精确认证材料。实际日志永远不输出这些值。
         let mut log_secrets: Vec<String> = Vec::new();
+        #[cfg(test)]
+        if let Some(barrier) = &self.pre_auth_barrier {
+            barrier.entered.notify_one();
+            barrier.release.notified().await;
+        }
         let mut auth_headers = if let Some(mut auth) = adapter.extract_auth(provider) {
             // GitHub Copilot 特殊处理：从 CopilotAuthManager 获取真实 token
             if auth.strategy == AuthStrategy::GitHubCopilot {
@@ -2592,10 +3203,10 @@ impl RequestForwarder {
         );
 
         // 确定超时
-        let timeout = if self.non_streaming_timeout.is_zero() {
+        let timeout = if effective_non_streaming_timeout.is_zero() {
             std::time::Duration::from_secs(600) // 默认 600 秒
         } else {
-            self.non_streaming_timeout
+            effective_non_streaming_timeout
         };
 
         // 获取全局代理 URL
@@ -2614,6 +3225,11 @@ impl RequestForwarder {
             is_copilot,
         );
 
+        // Begin model latency only after local credentials and headers are ready.
+        // A rectifier replay keeps the same lease and the original wire deadline.
+        if let Some(latency) = latency_attempt.as_mut() {
+            latency.begin_wire(&mut deadlines.wire);
+        }
         // 发送请求
         let response = if is_socks_proxy || !preserve_exact_header_case {
             // OpenAI / Copilot / Codex 类后端不依赖原始 header 大小写；走 reqwest
@@ -2627,13 +3243,20 @@ impl RequestForwarder {
                 // reqwest 的 timeout 是整请求超时；流式请求交给 response_processor
                 // 的首包/静默期超时控制，避免长流被总时长误杀。
                 request = request.timeout(std::time::Duration::from_secs(24 * 60 * 60));
-            } else if !self.non_streaming_timeout.is_zero() {
-                request = request.timeout(self.non_streaming_timeout);
+            } else if !effective_non_streaming_timeout.is_zero() {
+                request = request.timeout(effective_non_streaming_timeout);
             }
             for (key, value) in &ordered_headers {
                 request = request.header(key, value);
             }
-            let send = request.body(body_bytes).send();
+            let request = request
+                .body(body_bytes)
+                .build()
+                .map_err(map_reqwest_send_error)?;
+            let send = client.execute(request);
+            if let Some(evidence) = deadlines.evidence.as_deref_mut() {
+                evidence.send(outbound_model.as_deref());
+            }
             let send_result = if request_is_streaming {
                 let header_timeout = if effective_first_byte_timeout.is_zero() {
                     timeout
@@ -2668,6 +3291,22 @@ impl RequestForwarder {
                 body_bytes,
                 timeout,
                 upstream_proxy_url.as_deref(),
+                |event| {
+                    if let Some(evidence) = deadlines.evidence.as_deref_mut() {
+                        match event {
+                            super::hyper_client::WireEvent::Dispatch => {
+                                evidence.send(outbound_model.as_deref())
+                            }
+                            super::hyper_client::WireEvent::Retrying(error) => evidence
+                                .complete_attempt(
+                                    outbound_model.as_deref(),
+                                    Some(error),
+                                    None,
+                                    false,
+                                ),
+                        }
+                    }
+                },
             )
             .await?
         };
@@ -2676,33 +3315,67 @@ impl RequestForwarder {
         let status = response.status();
 
         if status.is_success() {
+            // Adaptive non-streaming latency covers the complete answer even when
+            // the legacy timeout is disabled. Keep the read inside forward's deadline.
+            let response = if !request_is_streaming
+                && latency_attempt.is_some()
+                && effective_non_streaming_timeout.is_zero()
+            {
+                let headers = response.headers().clone();
+                let body = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
+                ProxyResponse::buffered(status, headers, body)
+            } else {
+                response
+            };
             let mut response = self
                 .prepare_success_response_for_failover(
                     response,
                     request_is_streaming,
                     effective_first_byte_timeout,
+                    effective_non_streaming_timeout,
                 )
                 .await?;
             // Streaming requests normally return SSE. If a compatible gateway
             // explicitly returns JSON instead, buffer and validate it inside the retry
             // loop as well so a 2xx Anthropic error envelope can still fail over. Do
             // not buffer unknown content types: some gateways omit the SSE header.
-            if codex_responses_to_anthropic && (!request_is_streaming || response.is_json()) {
+            let fallback_active =
+                model_fallback_active(app_type, provider, &self.model_fallback_ladder);
+            let anthropic_response = codex_responses_to_anthropic
+                || (fallback_active
+                    && matches!(resolved_claude_api_format.as_deref(), Some("anthropic")));
+            let native_codex_responses = fallback_active
+                && matches!(app_type, AppType::Codex)
+                && !codex_responses_to_chat
+                && !codex_responses_to_anthropic
+                && split_endpoint_and_query(&effective_endpoint)
+                    .0
+                    .trim_end_matches('/')
+                    .ends_with("/responses");
+            if anthropic_response && (!request_is_streaming || response.is_json()) {
                 response = self
                     .validate_codex_anthropic_success_response(response)
                     .await?;
-            } else if model_fallback_active(app_type, provider, &self.model_fallback_ladder)
-                && request_is_streaming
-                && (codex_responses_to_anthropic
-                    || matches!(resolved_claude_api_format.as_deref(), Some("anthropic")))
-            {
+            } else if fallback_active && request_is_streaming && anthropic_response {
                 response = self
                     .validate_anthropic_stream_start(response, effective_first_byte_timeout)
                     .await?;
+            } else if fallback_active
+                && request_is_streaming
+                && (codex_responses_to_chat
+                    || matches!(resolved_claude_api_format.as_deref(), Some("openai_chat")))
+            {
+                response = if response.is_json() {
+                    self.validate_responses_success_response(response).await?
+                } else {
+                    self.validate_chat_stream_start(response, effective_first_byte_timeout)
+                        .await?
+                };
             } else if matches!(
                 resolved_claude_api_format.as_deref(),
                 Some("openai_responses")
-            ) {
+            ) || native_codex_responses
+            {
                 if !request_is_streaming || response.is_json() {
                     // Claude→Responses gateways can also return a semantic failure in an
                     // HTTP 2xx Response object. Validate buffered/JSON bodies inside the
@@ -2754,6 +3427,7 @@ impl RequestForwarder {
         response: ProxyResponse,
         request_is_streaming: bool,
         effective_first_byte_timeout: std::time::Duration,
+        effective_non_streaming_timeout: std::time::Duration,
     ) -> Result<ProxyResponse, ProxyError> {
         if request_is_streaming {
             return self
@@ -2761,13 +3435,13 @@ impl RequestForwarder {
                 .await;
         }
 
-        if self.non_streaming_timeout.is_zero() {
+        if effective_non_streaming_timeout.is_zero() {
             return Ok(response);
         }
 
         let status = response.status();
         let headers = response.headers().clone();
-        let body_timeout = self.non_streaming_timeout;
+        let body_timeout = effective_non_streaming_timeout;
         let body = tokio::time::timeout(
             body_timeout,
             response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES),
@@ -2805,6 +3479,9 @@ impl RequestForwarder {
         };
 
         if let Some(message) = codex_anthropic_error_envelope_message(&decoded) {
+            if let Some(error) = model_error_from_json(&decoded) {
+                return Err(error);
+            }
             return Err(ProxyError::TransformError(format!(
                 "Anthropic upstream returned a 2xx error envelope: {message}"
             )));
@@ -2832,6 +3509,9 @@ impl RequestForwarder {
         };
 
         if let Some(message) = responses_error_envelope_message(&decoded) {
+            if let Some(error) = model_error_from_json(&decoded) {
+                return Err(error);
+            }
             return Err(ProxyError::TransformError(format!(
                 "Responses upstream returned a 2xx failure: {message}"
             )));
@@ -2851,12 +3531,12 @@ impl RequestForwarder {
         let mut replay_chunks: Vec<Bytes> = Vec::new();
         let mut parse_buffer = String::new();
         let mut utf8_remainder = Vec::new();
+        let deadline = (!effective_first_byte_timeout.is_zero())
+            .then(|| tokio::time::Instant::now() + effective_first_byte_timeout);
 
         loop {
-            let next = if effective_first_byte_timeout.is_zero() {
-                stream.next().await
-            } else {
-                tokio::time::timeout(effective_first_byte_timeout, stream.next())
+            let next = if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, stream.next())
                     .await
                     .map_err(|_| {
                         ProxyError::Timeout(format!(
@@ -2864,6 +3544,8 @@ impl RequestForwarder {
                             effective_first_byte_timeout.as_secs()
                         ))
                     })?
+            } else {
+                stream.next().await
             };
 
             let Some(chunk) = next else {
@@ -2912,11 +3594,9 @@ impl RequestForwarder {
             }
 
             if replay_chunks.iter().map(Bytes::len).sum::<usize>() >= MAX_PRIME_BYTES {
-                log::warn!(
-                    "[Claude/Responses] semantic stream priming exceeded {MAX_PRIME_BYTES} bytes; committing buffered stream"
-                );
-                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
-                return Ok(ProxyResponse::streamed(status, headers, replay));
+                // A size limit is not evidence of first output. Reject the
+                // output-free prefix without fabricating latency/model failure.
+                return Err(ProxyError::ResponseBodyTooLarge(MAX_PRIME_BYTES));
             }
         }
     }
@@ -2929,35 +3609,29 @@ impl RequestForwarder {
         let status = response.status();
         let headers = response.headers().clone();
         let timeout = effective_first_byte_timeout;
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
         let mut stream = Box::pin(response.bytes_stream());
         let mut replay_chunks = Vec::new();
         let mut buffer = String::new();
         let mut remainder = Vec::new();
 
         loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                log::warn!(
-                    "[Claude/Anthropic] semantic stream priming exceeded total time budget; committing buffered stream"
-                );
-                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
-                return Ok(ProxyResponse::streamed(status, headers, replay));
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let next = tokio::time::timeout(remaining.min(timeout), stream.next())
-                .await
-                .ok();
-            let Some(next) = next else {
-                log::warn!(
-                    "[Claude/Anthropic] semantic stream priming timed out; committing buffered stream"
-                );
-                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
-                return Ok(ProxyResponse::streamed(status, headers, replay));
+            let next = if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, stream.next())
+                    .await
+                    .map_err(|_| {
+                        ProxyError::Timeout(format!(
+                            "Anthropic stream produced no semantic output within {}ms",
+                            timeout.as_millis()
+                        ))
+                    })?
+            } else {
+                stream.next().await
             };
             let Some(chunk) = next else {
-                let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok));
-                return Ok(ProxyResponse::streamed(status, headers, replay));
+                return Err(ProxyError::ForwardFailed(
+                    "Anthropic stream ended before producing output or a terminal event".into(),
+                ));
             };
             let chunk = chunk.map_err(|error| ProxyError::ForwardFailed(error.to_string()))?;
             crate::proxy::sse::append_utf8_safe(&mut buffer, &mut remainder, &chunk);
@@ -2970,25 +3644,22 @@ impl RequestForwarder {
                         .map(str::to_ascii_lowercase)
                 });
                 let event_is_error = event_name.as_deref() == Some("error");
-                let json_error = block.lines().any(|line| {
-                    crate::proxy::sse::strip_sse_field(line, "data")
-                        .and_then(|data| serde_json::from_str::<Value>(data).ok())
-                        .is_some_and(|value| {
-                            value.get("type").and_then(Value::as_str) == Some("error")
-                        })
-                });
+                let data = block
+                    .lines()
+                    .filter_map(|line| crate::proxy::sse::strip_sse_field(line, "data"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let value = serde_json::from_str::<Value>(&data).ok();
+                let json_event = value
+                    .as_ref()
+                    .and_then(|value| value.get("type"))
+                    .and_then(Value::as_str);
+                let json_error = json_event == Some("error");
                 if event_is_error || json_error {
                     return Err(upstream_error_from_sse_block(&block, 502));
                 }
-                if matches!(
-                    event_name.as_deref(),
-                    Some(
-                        "message_start"
-                            | "content_block_start"
-                            | "content_block_delta"
-                            | "message_stop"
-                    )
-                ) {
+                if anthropic_event_has_output(event_name.as_deref().or(json_event), value.as_ref())
+                {
                     let replay =
                         futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
                     return Ok(ProxyResponse::streamed(status, headers, replay));
@@ -2996,11 +3667,63 @@ impl RequestForwarder {
             }
 
             if replay_chunks.iter().map(Bytes::len).sum::<usize>() >= MAX_PRIME_BYTES {
-                log::warn!(
-                    "[Claude/Anthropic] semantic stream priming exceeded {MAX_PRIME_BYTES} bytes; committing buffered stream"
-                );
+                return Err(ProxyError::ResponseBodyTooLarge(MAX_PRIME_BYTES));
+            }
+        }
+    }
+
+    async fn validate_chat_stream_start(
+        &self,
+        response: ProxyResponse,
+        timeout: std::time::Duration,
+    ) -> Result<ProxyResponse, ProxyError> {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+        let mut stream = Box::pin(response.bytes_stream());
+        let mut replay_chunks = Vec::new();
+        let mut buffer = String::new();
+        let mut remainder = Vec::new();
+        loop {
+            let next = if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, stream.next())
+                    .await
+                    .map_err(|_| {
+                        ProxyError::Timeout(
+                            "Chat stream produced no semantic output before its deadline".into(),
+                        )
+                    })?
+            } else {
+                stream.next().await
+            };
+            let Some(chunk) = next else {
+                if let Some(outcome) = inspect_chat_start_event(&buffer) {
+                    outcome?;
+                    let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok));
+                    return Ok(ProxyResponse::streamed(status, headers, replay));
+                }
+                return Err(ProxyError::ForwardFailed(
+                    "Chat stream ended before output or a terminal event".into(),
+                ));
+            };
+            let chunk = chunk.map_err(|error| ProxyError::ForwardFailed(error.to_string()))?;
+            crate::proxy::sse::append_utf8_safe(&mut buffer, &mut remainder, &chunk);
+            replay_chunks.push(chunk);
+            if let Some(outcome) = inspect_responses_json_document(&buffer) {
+                outcome?;
                 let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
                 return Ok(ProxyResponse::streamed(status, headers, replay));
+            }
+            while let Some(block) = crate::proxy::sse::take_sse_block(&mut buffer) {
+                if let Some(outcome) = inspect_chat_start_event(&block) {
+                    outcome?;
+                    let replay =
+                        futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                    return Ok(ProxyResponse::streamed(status, headers, replay));
+                }
+            }
+            if replay_chunks.iter().map(Bytes::len).sum::<usize>() >= MAX_PRIME_BYTES {
+                return Err(ProxyError::ResponseBodyTooLarge(MAX_PRIME_BYTES));
             }
         }
     }
@@ -3221,6 +3944,48 @@ impl RequestForwarder {
             _ => ErrorCategory::NonRetryable,
         }
     }
+}
+
+fn rectify_codex_chat_token_parameter(body: &Value, error: &ProxyError) -> Option<Value> {
+    let ProxyError::UpstreamError {
+        status: 400,
+        body: Some(error_body),
+    } = error
+    else {
+        return None;
+    };
+    if error_body.len() > 16 * 1024 || body.get("max_completion_tokens").is_some() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(error_body).ok()?;
+    let error = value.get("error").unwrap_or(&value);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let unsupported = error.get("code").and_then(Value::as_str) == Some("unsupported_parameter")
+        || message.contains("unsupported")
+        || message.contains("not supported");
+    let param = error.get("param").and_then(Value::as_str);
+    if !unsupported
+        || param.is_some_and(|param| param != "max_tokens")
+        || !(error.get("param").and_then(Value::as_str) == Some("max_tokens")
+            || message.contains("max_tokens"))
+        || !message.contains("max_completion_tokens")
+    {
+        return None;
+    }
+    let budget = body
+        .get("max_output_tokens")
+        .or_else(|| body.get("max_tokens"))?
+        .clone();
+    let mut retry = body.clone();
+    let object = retry.as_object_mut()?;
+    object.remove("max_output_tokens");
+    object.remove("max_tokens");
+    object.insert("max_completion_tokens".into(), budget);
+    Some(retry)
 }
 
 /// 从 ProxyError 中提取错误消息
@@ -3477,13 +4242,14 @@ fn codex_anthropic_error_envelope_message(body: &[u8]) -> Option<String> {
 
 fn responses_error_envelope_message(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
+    let value = value.get("response").unwrap_or(&value);
     let status = value.get("status").and_then(Value::as_str);
     let has_error = value.get("error").is_some_and(|error| !error.is_null());
     if !matches!(status, Some("failed" | "cancelled")) && !has_error {
         return None;
     }
 
-    let error = value.get("error").unwrap_or(&value);
+    let error = value.get("error").unwrap_or(value);
     let error_type = error
         .get("type")
         .and_then(Value::as_str)
@@ -3544,6 +4310,15 @@ fn responses_upstream_error_from_sse_block(response: &Value, default_status: u16
     upstream_error_from_sse_block(&format!("data: {normalized}"), default_status)
 }
 
+/// Keep positive model-routing evidence from successful HTTP responses available
+/// to the retry planner. Unrecognized failures retain their existing error type.
+fn model_error_from_json(body: &[u8]) -> Option<ProxyError> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let response = value.get("response").unwrap_or(&value);
+    let error = responses_upstream_error_from_sse_block(response, 502);
+    super::model_fallback::is_model_scoped_error(&error).then_some(error)
+}
+
 /// Prompt caching is part of the Codex→Anthropic protocol bridge rather than an
 /// optional Bedrock optimizer. Codex requests do not contain Anthropic
 /// `cache_control`, so keep bridge caching on by default while still honoring the
@@ -3567,11 +4342,115 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
     }
     let _: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_message(trimmed.as_bytes()) {
+        if let Some(error) = model_error_from_json(trimmed.as_bytes()) {
+            return Some(Err(error));
+        }
         return Some(Err(ProxyError::TransformError(format!(
             "Responses upstream returned a 2xx failure: {message}"
         ))));
     }
     Some(Ok(()))
+}
+
+fn inspect_chat_start_event(block: &str) -> Option<Result<(), ProxyError>> {
+    let data = block
+        .lines()
+        .filter_map(|line| crate::proxy::sse::strip_sse_field(line, "data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if data.trim() == "[DONE]" {
+        return Some(Ok(()));
+    }
+    let value: Value = serde_json::from_str(&data).ok()?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Some(Err(upstream_error_from_sse_block(block, 502)));
+    }
+    let choices = value.get("choices")?.as_array()?;
+    choices
+        .iter()
+        .any(|choice| {
+            if choice
+                .get("finish_reason")
+                .is_some_and(|reason| !reason.is_null())
+            {
+                return true;
+            }
+            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+                return false;
+            };
+            ["content", "reasoning_content", "reasoning", "refusal"]
+                .iter()
+                .any(|field| {
+                    delta
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+                || delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty())
+                || delta
+                    .get("function_call")
+                    .is_some_and(|call| !call.is_null())
+        })
+        .then_some(Ok(()))
+}
+
+/// Empty lifecycle carriers are not first output. Unknown content/tool carriers
+/// commit conservatively: replaying an unfamiliar tool action is unsafe.
+fn content_has_output(content: &Value) -> bool {
+    if let Some(items) = content.as_array() {
+        return items.iter().any(content_has_output);
+    }
+    let kind = content.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "text" | "output_text" | "summary_text" | "thinking" | "refusal" => {
+            ["text", "thinking", "refusal"].iter().any(|field| {
+                content
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            })
+        }
+        "message" => content.get("content").is_some_and(content_has_output),
+        "reasoning" => {
+            content.get("summary").is_some_and(content_has_output)
+                || content.get("content").is_some_and(content_has_output)
+        }
+        "" => false,
+        _ => true,
+    }
+}
+
+fn anthropic_event_has_output(event: Option<&str>, value: Option<&Value>) -> bool {
+    match event {
+        Some("message_start" | "ping" | "content_block_stop" | "message_delta") | None => false,
+        Some("message_stop") => true,
+        Some("content_block_start") => value
+            .and_then(|value| value.get("content_block"))
+            .is_some_and(content_has_output),
+        Some("content_block_delta") => {
+            let Some(delta) = value.and_then(|value| value.get("delta")) else {
+                return false;
+            };
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta" | "thinking_delta" | "input_json_delta" | "signature_delta") => {
+                    ["text", "thinking", "partial_json", "signature"]
+                        .iter()
+                        .any(|field| {
+                            delta
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| !text.is_empty())
+                        })
+                }
+                Some(_) => true,
+                None => false,
+            }
+        }
+        Some(_) => true,
+    }
 }
 
 /// Inspect one complete Responses SSE block while the response is still inside
@@ -3614,6 +4493,25 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
             Some(Err(responses_upstream_error_from_sse_block(response, 502)))
         }
         "response.created" | "response.in_progress" | "response.queued" => None,
+        "response.output_item.added" | "response.output_item.done" => value
+            .get("item")
+            .is_some_and(content_has_output)
+            .then_some(Ok(())),
+        "response.content_part.added"
+        | "response.content_part.done"
+        | "response.reasoning_summary_part.added"
+        | "response.reasoning_summary_part.done" => value
+            .get("part")
+            .is_some_and(content_has_output)
+            .then_some(Ok(())),
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta" => value
+            .get("delta")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+            .then_some(Ok(())),
         "" => None,
         // Productive output, incomplete, and completed terminals are all safe to
         // expose. Mid-stream failures after this point are surfaced by the converter
@@ -4207,7 +5105,7 @@ mod tests {
         }
     }
 
-    fn test_forwarder(
+    pub(super) fn test_forwarder(
         non_streaming_timeout: Duration,
         streaming_first_byte_timeout: Duration,
     ) -> RequestForwarder {
@@ -4237,6 +5135,7 @@ mod tests {
             },
             model_fallback_ladder: crate::provider::ModelFallbackPolicy::default(),
             timeout_triggers_model_fallback: false,
+            pre_auth_barrier: None,
         }
     }
 
@@ -4615,11 +5514,389 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn latency_semantic_chat_role_only_and_empty_delta_do_not_commit() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for data in [
+            json!({"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"content":""},"finish_reason":null}]}),
+        ] {
+            let chunk = Bytes::from(format!("data: {data}\n\n"));
+            let stream = futures::stream::once(async { Ok::<_, std::io::Error>(chunk) })
+                .chain(futures::stream::pending());
+            let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), stream);
+            assert!(matches!(
+                forwarder
+                    .validate_chat_stream_start(response, Duration::from_millis(20))
+                    .await,
+                Err(ProxyError::Timeout(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn latency_semantic_chat_commits_text_reasoning_tools_and_terminal() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for delta in [
+            json!({"content":"hello"}),
+            json!({"reasoning_content":"consider"}),
+            json!({"tool_calls":[{"index":0,"id":"t1","function":{"name":"run"}}]}),
+            json!({"function_call":{"name":"run"}}),
+        ] {
+            let chunk = Bytes::from(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":delta,"finish_reason":null}]})
+            ));
+            let stream = futures::stream::once(async { Ok::<_, std::io::Error>(chunk) })
+                .chain(futures::stream::pending());
+            let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), stream);
+            assert!(forwarder
+                .validate_chat_stream_start(response, Duration::from_millis(20))
+                .await
+                .is_ok());
+        }
+        for data in [
+            "[DONE]",
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            let chunk = Bytes::from(format!("data: {data}\n\n"));
+            let stream = futures::stream::once(async { Ok::<_, std::io::Error>(chunk) })
+                .chain(futures::stream::pending());
+            let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), stream);
+            assert!(forwarder
+                .validate_chat_stream_start(response, Duration::from_millis(20))
+                .await
+                .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn latency_semantic_chat_200_error_preserves_model_evidence() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                b"data: {\"error\":{\"code\":\"model_not_found\",\"message\":\"missing\"}}\n\n",
+            ))]),
+        );
+        let error = forwarder
+            .validate_chat_stream_start(response, Duration::from_millis(20))
+            .await
+            .err()
+            .expect("semantic model error");
+        assert!(super::super::model_fallback::is_model_scoped_error(&error));
+    }
+
+    #[tokio::test]
+    async fn latency_semantic_anthropic_metadata_does_not_commit_stream() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for data in [
+            json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}),
+        ] {
+            let chunk = Bytes::from(format!("data: {data}\n\n"));
+            let stream = futures::stream::once(async { Ok::<_, std::io::Error>(chunk) })
+                .chain(futures::stream::pending());
+            let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), stream);
+            assert!(
+                matches!(
+                    forwarder
+                        .validate_anthropic_stream_start(response, Duration::from_millis(20))
+                        .await,
+                    Err(ProxyError::Timeout(_))
+                ),
+                "metadata must not count as useful output: {data}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn latency_semantic_anthropic_productive_output_and_tools_commit_immediately() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for data in [
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"consider"}}),
+            json!({"type":"content_block_start","content_block":{"type":"text","text":"hello"}}),
+            json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"run","input":{}}}),
+            json!({"type":"message_stop"}),
+        ] {
+            let chunk = Bytes::from(format!("data: {data}\n\n"));
+            let stream = futures::stream::once(async { Ok::<_, std::io::Error>(chunk) })
+                .chain(futures::stream::pending());
+            let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), stream);
+            assert!(
+                forwarder
+                    .validate_anthropic_stream_start(response, Duration::from_millis(20))
+                    .await
+                    .is_ok(),
+                "output/tool start must commit: {data}"
+            );
+        }
+    }
+
+    #[test]
+    fn latency_semantic_responses_metadata_and_empty_deltas_do_not_commit() {
+        for data in [
+            json!({"type":"response.output_item.added","item":{"type":"message","content":[]}}),
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":""}}),
+            json!({"type":"response.output_text.delta","delta":""}),
+            json!({"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}),
+        ] {
+            assert!(
+                inspect_responses_start_event(&format!("data: {data}")).is_none(),
+                "metadata must keep waiting: {data}"
+            );
+        }
+    }
+
+    #[test]
+    fn latency_semantic_responses_productive_output_tools_and_terminals_commit() {
+        for data in [
+            json!({"type":"response.output_text.delta","delta":"hello"}),
+            json!({"type":"response.reasoning_summary_text.delta","delta":"consider"}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","name":"run","arguments":""}}),
+            json!({"type":"response.output_item.added","item":{"type":"web_search_call","status":"in_progress"}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            assert!(
+                matches!(
+                    inspect_responses_start_event(&format!("data: {data}")),
+                    Some(Ok(()))
+                ),
+                "output/tool start must commit: {data}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_anthropic_heartbeat_stall_times_out() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let heartbeat = futures::stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b": heartbeat\n\n"))
+        });
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            heartbeat.chain(futures::stream::pending()),
+        );
+        assert!(matches!(
+            forwarder
+                .validate_anthropic_stream_start(response, Duration::from_millis(20))
+                .await,
+            Err(ProxyError::Timeout(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_anthropic_eof_without_output_is_not_success() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            ))]),
+        );
+        assert!(matches!(
+            forwarder
+                .validate_anthropic_stream_start(response, Duration::from_secs(1))
+                .await,
+            Err(ProxyError::ForwardFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_anthropic_zero_timeout_still_detects_model_errors() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"model_not_found\"}}\n\n",
+            ))]),
+        );
+        let error = forwarder
+            .validate_anthropic_stream_start(response, Duration::ZERO)
+            .await
+            .err()
+            .expect("zero disables the timer, not semantic error inspection");
+        assert!(super::super::model_fallback::is_model_scoped_error(&error));
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_anthropic_accepts_json_type_without_event_label() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let expected = Bytes::from_static(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n");
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter([Ok::<Bytes, std::io::Error>(expected.clone())]),
+        );
+        let result = forwarder
+            .validate_anthropic_stream_start(response, Duration::from_secs(1))
+            .await
+            .expect("valid typed SSE must remain compatible without an event field");
+        assert_eq!(
+            result
+                .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_responses_heartbeats_do_not_reset_deadline() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let chunks = futures::stream::iter(0..6).then(|index| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(if index == 5 {
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            } else {
+                b": heartbeat\n\n"
+            }))
+        });
+        let response = ProxyResponse::streamed(StatusCode::OK, HeaderMap::new(), chunks);
+        assert!(matches!(
+            forwarder
+                .validate_responses_stream_start(response, Duration::from_millis(25))
+                .await,
+            Err(ProxyError::Timeout(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fallback_semantic_json_errors_preserve_model_evidence() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for anthropic in [false, true] {
+            let response = ProxyResponse::buffered(
+                StatusCode::OK,
+                HeaderMap::new(),
+                Bytes::from_static(br#"{"status":"failed","type":"error","error":{"code":"model_not_found","message":"missing"}}"#),
+            );
+            let result = if anthropic {
+                forwarder
+                    .validate_codex_anthropic_success_response(response)
+                    .await
+            } else {
+                forwarder
+                    .validate_responses_success_response(response)
+                    .await
+            };
+            let error = result.err().expect("semantic failure");
+            assert!(super::super::model_fallback::is_model_scoped_error(&error));
+        }
+        let error = inspect_responses_json_document(
+            r#"{"status":"failed","error":{"code":"model_unavailable"}}"#,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(super::super::model_fallback::is_model_scoped_error(&error));
+    }
+
+    async fn assert_partial_json_stream_forward_times_out(app_type: AppType) {
+        use axum::{body::Body, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        ensure_crypto_provider();
+        // Match app startup: create the pooled client before the timed request.
+        crate::proxy::http_client::init(None).unwrap();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let capture = observed.clone();
+        let router = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            capture.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(body["model"], "m1");
+            async move {
+                let partial_json = futures::stream::once(async {
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{\"error\":"))
+                });
+                http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(
+                        partial_json.chain(futures::stream::pending()),
+                    ))
+                    .unwrap()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut provider = provider_with_effective_model_fallback();
+        provider.settings_config = if matches!(app_type, AppType::Codex) {
+            json!({
+                "auth":{"OPENAI_API_KEY":"fixture-key"},
+                "config":format!("model_provider = 'custom'\nmodel = 'm1'\n[model_providers.custom]\nbase_url = '{base}/v1'\nwire_api = 'responses'\n")
+            })
+        } else {
+            json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"fixture-key"}})
+        };
+        let mut forwarder = test_forwarder(Duration::ZERO, Duration::from_millis(100));
+        forwarder.model_fallback_ladder = test_ladder();
+        let adapter = get_adapter(&app_type).unwrap();
+        let (endpoint, body) = if matches!(app_type, AppType::Codex) {
+            (
+                "/v1/responses",
+                json!({"model":"m1","input":"hello","stream":true}),
+            )
+        } else {
+            (
+                "/v1/messages",
+                json!({"model":"m1","messages":[],"stream":true}),
+            )
+        };
+        let mut permit = None;
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            forwarder.forward(
+                &app_type,
+                &http::Method::POST,
+                &provider,
+                endpoint,
+                &body,
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                None,
+                &mut permit,
+                None,
+            ),
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            1,
+            "real upstream received the request; failure={:?}",
+            result
+                .as_ref()
+                .ok()
+                .and_then(|result| result.as_ref().err())
+                .map(|failure| &failure.error)
+        );
+        let failure = result
+            .expect("partial JSON must not escape the first-byte deadline")
+            .err()
+            .expect("incomplete JSON cannot be treated as successful output");
+        assert!(matches!(failure.error, ProxyError::Timeout(_)));
+        assert_eq!(failure.outbound_model.as_deref(), Some("m1"));
+    }
+
+    #[tokio::test]
+    async fn fallback_forward_bounds_partial_anthropic_json_stream() {
+        assert_partial_json_stream_forward_times_out(AppType::Claude).await;
+    }
+
+    #[tokio::test]
+    async fn fallback_forward_bounds_partial_responses_json_stream() {
+        assert_partial_json_stream_forward_times_out(AppType::Codex).await;
+    }
+
+    #[tokio::test]
     async fn anthropic_semantic_prime_replays_ping_and_message_start_byte_exactly() {
         let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
         let first = Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
         let second =
-            Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+            Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         let expected = [first.as_ref(), second.as_ref()].concat();
         let response = ProxyResponse::streamed(
             StatusCode::OK,
@@ -4644,7 +5921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_semantic_prime_commits_on_size_and_total_time_budget() {
+    async fn anthropic_semantic_prime_rejects_oversized_output_free_prefix_and_ping_only_eof() {
         let forwarder = test_forwarder(Duration::from_millis(20), Duration::from_secs(1));
         let oversized = Bytes::from(vec![b'x'; MAX_PRIME_BYTES]);
         let response = ProxyResponse::streamed(
@@ -4652,10 +5929,12 @@ mod tests {
             HeaderMap::new(),
             futures::stream::iter([Ok::<Bytes, std::io::Error>(oversized)]),
         );
-        assert!(forwarder
-            .validate_anthropic_stream_start(response, Duration::from_secs(1))
-            .await
-            .is_ok());
+        assert!(matches!(
+            forwarder
+                .validate_anthropic_stream_start(response, Duration::from_secs(1))
+                .await,
+            Err(ProxyError::ResponseBodyTooLarge(limit)) if limit == MAX_PRIME_BYTES
+        ));
 
         let response = ProxyResponse::streamed(
             StatusCode::OK,
@@ -4668,11 +5947,11 @@ mod tests {
         assert!(forwarder
             .validate_anthropic_stream_start(response, Duration::from_secs(1))
             .await
-            .is_ok());
+            .is_err());
     }
 
     #[tokio::test]
-    async fn anthropic_semantic_prime_checks_error_before_size_fail_open() {
+    async fn anthropic_semantic_prime_checks_error_before_size_limit() {
         let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
         let mut bytes = vec![b'x'; MAX_PRIME_BYTES];
         bytes.extend_from_slice(b"\nevent: error\ndata: {\"type\":\"error\"}\n\n");
@@ -4715,7 +5994,7 @@ mod tests {
             StatusCode::OK,
             HeaderMap::new(),
             futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
-                b"event: message_start\ndata: {\"type\":\"message_start\",\"text\":\"event: error\"}\n\n",
+                b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"event: error\"}}\n\n",
             ))]),
         );
         assert!(forwarder
@@ -4737,7 +6016,12 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, false, Duration::from_secs(1))
+            .prepare_success_response_for_failover(
+                response,
+                false,
+                Duration::from_secs(1),
+                forwarder.non_streaming_timeout,
+            )
             .await
             .expect("response should be buffered");
 
@@ -4762,7 +6046,12 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, false, Duration::from_secs(1))
+            .prepare_success_response_for_failover(
+                response,
+                false,
+                Duration::from_secs(1),
+                forwarder.non_streaming_timeout,
+            )
             .await
         {
             Ok(_) => panic!("body read errors should fail the attempt"),
@@ -4785,7 +6074,12 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, true, Duration::from_secs(1))
+            .prepare_success_response_for_failover(
+                response,
+                true,
+                Duration::from_secs(1),
+                forwarder.non_streaming_timeout,
+            )
             .await
             .expect("stream should be primed");
 
@@ -4810,7 +6104,12 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, true, Duration::from_secs(1))
+            .prepare_success_response_for_failover(
+                response,
+                true,
+                Duration::from_secs(1),
+                forwarder.non_streaming_timeout,
+            )
             .await
         {
             Ok(_) => panic!("first chunk errors should fail the attempt"),
@@ -4827,6 +6126,169 @@ mod tests {
         ONCE.call_once(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
+    }
+
+    #[tokio::test]
+    async fn primary_model_breaker_checks_final_mapping_without_blocking_other_models() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::Mutex;
+
+        ensure_crypto_provider();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = captured.clone();
+        let app = Router::new().route("/v1/messages", post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                observed.lock().unwrap().push(body["model"].as_str().unwrap().to_string());
+                Json(json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut forwarder = test_forwarder(Duration::from_secs(2), Duration::from_secs(2));
+        forwarder.model_fallback_ladder = test_ladder();
+        let mut provider = provider_with_effective_model_fallback();
+        provider.settings_config = json!({"env":{
+            "ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"fixture-key",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL":"m1","ANTHROPIC_DEFAULT_SONNET_MODEL":"available"
+        }});
+        let db = forwarder.router.database();
+        db.save_provider("claude", &provider).unwrap();
+        for _ in 0..4 {
+            forwarder
+                .model_breakers
+                .record_failure(&provider.id, "claude", "m1", false, "model unavailable")
+                .await;
+        }
+        let before = db
+            .get_model_route_health(&provider.id, "claude", "m1")
+            .await
+            .unwrap();
+        let adapter = get_adapter(&AppType::Claude).unwrap();
+        let mut permit = None;
+        let blocked = forwarder
+            .forward(
+                &AppType::Claude,
+                &http::Method::POST,
+                &provider,
+                "/v1/messages",
+                &json!({"model":"claude-opus","messages":[],"stream":false}),
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                None,
+                &mut permit,
+                None,
+            )
+            .await
+            .err()
+            .expect("mapped unavailable model must be rejected locally");
+        assert!(matches!(blocked.error, ProxyError::ModelCircuitOpen(ref model) if model == "m1"));
+        assert_eq!(blocked.outbound_model.as_deref(), Some("m1"));
+        assert!(permit.is_none());
+        assert!(captured.lock().unwrap().is_empty());
+        let after = db
+            .get_model_route_health(&provider.id, "claude", "m1")
+            .await
+            .unwrap();
+        assert_eq!(before.consecutive_failures, after.consecutive_failures);
+        assert_eq!(before.last_failure_at, after.last_failure_at);
+
+        let available = forwarder
+            .forward(
+                &AppType::Claude,
+                &http::Method::POST,
+                &provider,
+                "/v1/messages",
+                &json!({"model":"claude-sonnet","messages":[],"stream":false}),
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                None,
+                &mut permit,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(
+            available.is_ok(),
+            "another model on the same provider remains usable"
+        );
+        assert_eq!(captured.lock().unwrap().as_slice(), ["available"]);
+    }
+
+    #[tokio::test]
+    async fn primary_breaker_is_bypassed_when_ladder_depth_is_zero() {
+        assert_primary_breaker_bypassed_without_usable_chain(true).await;
+    }
+
+    #[tokio::test]
+    async fn primary_breaker_is_bypassed_when_no_chain_matches_the_model() {
+        assert_primary_breaker_bypassed_without_usable_chain(false).await;
+    }
+
+    async fn assert_primary_breaker_bypassed_without_usable_chain(zero_depth: bool) {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        ensure_crypto_provider();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let app = Router::new().route("/v1/messages", post(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut forwarder = test_forwarder(Duration::from_secs(2), Duration::from_secs(2));
+        forwarder.model_fallback_ladder = test_ladder();
+        if zero_depth {
+            forwarder.route_attempt_limits.max_ladder_depth = 0;
+        } else {
+            forwarder.model_fallback_ladder.chains[0].primary_model = "unrelated".into();
+        }
+        let mut provider = provider_with_effective_model_fallback();
+        provider.settings_config = json!({"env":{
+            "ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"fixture-key","ANTHROPIC_MODEL":"m1"
+        }});
+        forwarder
+            .router
+            .database()
+            .save_provider("claude", &provider)
+            .unwrap();
+        for _ in 0..4 {
+            forwarder
+                .model_breakers
+                .record_failure(&provider.id, "claude", "m1", false, "model unavailable")
+                .await;
+        }
+        let adapter = get_adapter(&AppType::Claude).unwrap();
+        let mut permit = None;
+        let result = forwarder
+            .forward(
+                &AppType::Claude,
+                &http::Method::POST,
+                &provider,
+                "/v1/messages",
+                &json!({"model":"client-alias","messages":[],"stream":false}),
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                None,
+                &mut permit,
+                None,
+            )
+            .await;
+        server.abort();
+        let error = result.as_ref().err().map(|failure| &failure.error);
+        assert!(
+            result.is_ok(),
+            "without a usable model chain the primary remains requestable: {error:?}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(permit.is_none());
     }
 
     /// 指向必然连接失败的端口，让请求在模型解析之后、拿到上游响应之前失败。
@@ -4852,6 +6314,8 @@ mod tests {
                 &Extensions::new(),
                 adapter.as_ref(),
                 model_override,
+                &mut None,
+                None,
             )
             .await
         {
@@ -4874,6 +6338,255 @@ mod tests {
             Some("claude-sonnet-4-5"),
             "失败路径必须带回本次实际发往上游的模型名"
         );
+    }
+
+    async fn observed_codex_model(
+        api_format: &str,
+        workspace: bool,
+        model_override: Option<&str>,
+    ) -> String {
+        use axum::{routing::post, Json, Router};
+        ensure_crypto_provider();
+        let observed = Arc::new(std::sync::Mutex::new(None::<String>));
+        let capture = observed.clone();
+        let router = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                *capture.lock().unwrap() = body["model"].as_str().map(str::to_owned);
+                Json(json!({"id":"fixture","model":body["model"]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut provider = test_provider_with_type(None);
+        provider.settings_config = json!({
+            "auth":{"OPENAI_API_KEY":"fixture-key"},
+            "config":format!("model_provider = 'custom'\nmodel = 'company-model'\n[model_providers.custom]\nbase_url = '{base}'\nwire_api = 'responses'\n"),
+            "modelCatalog":{"models":[{"model":"gpt-6.1-sol"}]}
+        });
+        if workspace {
+            // Workspace projections never expose an advanced-page catalog.
+            provider
+                .settings_config
+                .as_object_mut()
+                .unwrap()
+                .remove("modelCatalog");
+            provider.settings_config["ccSwitchWorkspace"] =
+                json!({"connectionId":"company","revision":1,"modelId":"company-model"});
+        }
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .api_format = Some(api_format.into());
+        let adapter = get_adapter(&AppType::Codex).unwrap();
+        let forwarder = test_forwarder(Duration::from_secs(2), Duration::from_secs(2));
+        let result = forwarder
+            .forward(
+                &AppType::Codex,
+                &http::Method::POST,
+                &provider,
+                "/v1/responses",
+                &json!({"model":"gpt-6.1-sol","input":"hello","stream":false}),
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+                model_override,
+                &mut None,
+                None,
+            )
+            .await;
+        server.abort();
+        if let Err(failure) = result {
+            panic!("forward failed: {:?}", failure.error);
+        }
+        let model = observed
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upstream request captured");
+        model
+    }
+
+    #[tokio::test]
+    async fn workspace_codex_native_responses_replaces_stale_client_model() {
+        assert_eq!(
+            observed_codex_model("openai_responses", true, None).await,
+            "company-model"
+        );
+    }
+
+    fn token_parameter_error() -> Value {
+        json!({"error":{"code":"unsupported_parameter","param":"max_tokens","message":"max_tokens is not supported; use max_completion_tokens"}})
+    }
+
+    async fn observed_token_compatibility(
+        status: u16,
+        error_body: Value,
+        delay: Duration,
+        budget: Duration,
+    ) -> (Vec<Value>, Option<ProxyError>, Duration) {
+        use axum::{routing::post, Json, Router};
+        ensure_crypto_provider();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = observed.clone();
+        let router = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            let error_body = error_body.clone();
+            async move {
+                capture.lock().unwrap().push(body.clone());
+                let response_delay = if body.get("max_tokens").is_some() { delay } else { delay * 3 };
+                tokio::time::sleep(response_delay).await;
+                if body.get("max_tokens").is_some() {
+                    (http::StatusCode::from_u16(status).unwrap(), Json(error_body))
+                } else {
+                    (http::StatusCode::OK, Json(json!({"id":"fixture","choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]})))
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut provider = test_provider_with_type(None);
+        provider.settings_config = json!({
+            "auth":{"OPENAI_API_KEY":"fixture-key"},
+            "config":format!("model_provider = 'custom'\nmodel = 'company-model'\n[model_providers.custom]\nbase_url = '{base}'\nwire_api = 'responses'\n"),
+            "ccSwitchWorkspace":{"connectionId":"fixture","modelId":"company-model"}
+        });
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .api_format = Some("openai_chat".into());
+        let adapter = get_adapter(&AppType::Codex).unwrap();
+        let forwarder = test_forwarder(budget, budget);
+        let started = std::time::Instant::now();
+        let result = forwarder.forward(
+            &AppType::Codex, &http::Method::POST, &provider, "/v1/responses",
+            &json!({"model":"old-model","input":"keep input","stream":false,"reasoning":{"effort":"high"},"max_output_tokens":256}),
+            &HeaderMap::new(), &Extensions::new(), adapter.as_ref(), Some("backup-model"), &mut None,
+        None,).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        let requests = observed.lock().unwrap().clone();
+        (requests, result.err().map(|failure| failure.error), elapsed)
+    }
+
+    #[tokio::test]
+    async fn codex_chat_token_compatibility_preserves_request_and_model_override() {
+        let (requests, error, _) = observed_token_compatibility(
+            400,
+            token_parameter_error(),
+            Duration::ZERO,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(requests.len(), 2);
+        let mut expected = requests[0].clone();
+        expected.as_object_mut().unwrap().remove("max_tokens");
+        expected["max_completion_tokens"] = json!(256);
+        assert_eq!(requests[1], expected);
+        assert_eq!(requests[1]["model"], "backup-model");
+        assert_eq!(requests[1]["reasoning_effort"], "high");
+    }
+
+    #[tokio::test]
+    async fn codex_chat_token_compatibility_does_not_retry_other_errors() {
+        for (status, body) in [
+            (
+                400,
+                json!({"error":{"code":"unsupported_parameter","param":"other","message":"unsupported other field"}}),
+            ),
+            (
+                400,
+                json!({"error":{"code":"unsupported_parameter","param":"max_completion_tokens","message":"max_tokens is supported; max_completion_tokens is not supported"}}),
+            ),
+            (401, token_parameter_error()),
+            (403, token_parameter_error()),
+            (429, token_parameter_error()),
+        ] {
+            let (requests, error, _) =
+                observed_token_compatibility(status, body, Duration::ZERO, Duration::from_secs(2))
+                    .await;
+            assert_eq!(requests.len(), 1, "{status}");
+            assert!(error.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_chat_token_compatibility_shares_one_attempt_timeout() {
+        let (requests, error, elapsed) = observed_token_compatibility(
+            400,
+            token_parameter_error(),
+            Duration::from_millis(300),
+            Duration::from_millis(700),
+        )
+        .await;
+        assert_eq!(requests.len(), 2, "{error:?}");
+        assert!(matches!(error, Some(ProxyError::Timeout(_))), "{error:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn codex_chat_token_compatibility_rejects_oversized_and_preconverted_requests() {
+        let body = json!({"input":"hello","max_output_tokens":256});
+        for error in [
+            ProxyError::UpstreamError {
+                status: 400,
+                body: Some("x".repeat(16 * 1024 + 1)),
+            },
+            ProxyError::UpstreamError {
+                status: 400,
+                body: Some("not JSON".into()),
+            },
+        ] {
+            assert!(rectify_codex_chat_token_parameter(&body, &error).is_none());
+        }
+        let error = ProxyError::UpstreamError {
+            status: 400,
+            body: Some(token_parameter_error().to_string()),
+        };
+        assert!(
+            rectify_codex_chat_token_parameter(&json!({"max_completion_tokens":256}), &error)
+                .is_none()
+        );
+        assert!(
+            rectify_codex_chat_token_parameter(&json!({"input":"no output limit"}), &error)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_codex_all_protocols_preserve_fallback_override() {
+        for protocol in ["openai_responses", "openai_chat", "anthropic"] {
+            assert_eq!(
+                observed_codex_model(protocol, true, Some("backup-model")).await,
+                "backup-model",
+                "{protocol}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_codex_converted_protocols_replace_stale_client_model() {
+        for protocol in ["openai_chat", "anthropic"] {
+            assert_eq!(
+                observed_codex_model(protocol, true, None).await,
+                "company-model",
+                "{protocol}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn advanced_codex_catalog_selection_is_preserved() {
+        for protocol in ["openai_responses", "openai_chat", "anthropic"] {
+            assert_eq!(
+                observed_codex_model(protocol, false, None).await,
+                "gpt-6.1-sol",
+                "{protocol}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
 
 pub const CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "custom";
@@ -567,11 +568,46 @@ const CODEX_RESERVED_MODEL_PROVIDER_IDS: &[&str] = &[
 
 /// 获取 Codex 配置目录路径
 pub fn get_codex_config_dir() -> PathBuf {
-    if let Some(custom) = crate::settings::get_codex_override_dir() {
+    let home = get_home_dir();
+    let env_home = std::env::var("CODEX_HOME").ok();
+    // Existing unit fixtures use a process-local test home. A developer's real
+    // CODEX_HOME must never redirect those fixtures into live credentials.
+    #[cfg(test)]
+    let env_home = env_home.filter(|raw| {
+        let path = Path::new(raw.trim());
+        std::env::var_os("CC_SWITCH_TEST_HOME").is_none()
+            || !path.is_absolute()
+            || (path_is_within(&home, path)
+                && path.canonicalize().ok().is_none_or(|resolved| {
+                    path_is_within(
+                        &home.canonicalize().unwrap_or_else(|_| home.clone()),
+                        &resolved,
+                    )
+                }))
+    });
+    codex_config_dir_from_sources(
+        &home,
+        crate::settings::get_codex_override_dir(),
+        env_home.as_deref(),
+    )
+}
+
+fn codex_config_dir_from_sources(
+    home: &Path,
+    explicit: Option<PathBuf>,
+    env_home: Option<&str>,
+) -> PathBuf {
+    if let Some(custom) = explicit {
         return custom;
     }
-
-    get_home_dir().join(".codex")
+    if let Some(raw) = env_home.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return path;
+        }
+        log::warn!("CODEX_HOME 不是绝对路径；为避免客户端工作目录差异，使用默认 Codex 目录");
+    }
+    home.join(".codex")
 }
 
 /// 获取 Codex auth.json 路径
@@ -1821,38 +1857,77 @@ fn codex_bundled_models_command(candidate: &Path) -> Command {
     command
 }
 
+// Bound the entire candidate search, not just each potentially broken shim.
+const CODEX_CATALOG_QUERY_BUDGET: Duration = Duration::from_secs(3);
+const CODEX_CATALOG_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
+const CODEX_CATALOG_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
+
 fn load_codex_model_template_from_bundled() -> Result<Option<Value>, AppError> {
-    for candidate in codex_cli_candidates() {
-        let candidate_label = candidate.to_string_lossy();
-        let output = match codex_bundled_models_command(&candidate).output() {
-            Ok(output) => output,
-            Err(err) => {
-                log::debug!("failed to run `{candidate_label} debug models --bundled`: {err}");
-                continue;
-            }
-        };
+    Ok(query_codex_catalog_candidates(
+        codex_cli_candidates(),
+        CODEX_CATALOG_QUERY_BUDGET,
+        codex_bundled_models_command,
+    ))
+}
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            log::debug!("`{candidate_label} debug models --bundled` failed: {stderr}");
-            continue;
+fn query_codex_catalog_candidates(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    budget: Duration,
+    mut command_for: impl FnMut(&Path) -> Command,
+) -> Option<Value> {
+    let deadline = Instant::now() + budget;
+    for candidate in candidates {
+        if Instant::now() >= deadline {
+            break;
         }
-
-        let catalog: Value = match serde_json::from_slice(&output.stdout) {
-            Ok(catalog) => catalog,
-            Err(e) => {
-                log::debug!(
-                    "Failed to parse `{candidate_label} debug models --bundled` output: {e}"
-                );
-                continue;
-            }
-        };
-        if let Some(template) = find_codex_model_template(&catalog) {
-            return Ok(Some(template));
+        let candidate_deadline = deadline.min(Instant::now() + CODEX_CATALOG_CANDIDATE_TIMEOUT);
+        if let Some(template) =
+            query_codex_catalog_template(&mut command_for(&candidate), candidate_deadline)
+        {
+            return Some(template);
         }
     }
+    None
+}
 
-    Ok(None)
+fn query_codex_catalog_template(command: &mut Command, deadline: Instant) -> Option<Value> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    // A pipe can fill before try_wait observes exit. A private temporary file
+    // lets the helper finish even for large catalogs, without reader threads
+    // that could outlive the timeout. Discard stderr rather than expose CLI auth.
+    let output = tempfile::NamedTempFile::new().ok()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output.as_file().try_clone().ok()?))
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let status = loop {
+        let status = child.try_wait();
+        let over_limit = output
+            .as_file()
+            .metadata()
+            .map_or(true, |metadata| metadata.len() > CODEX_CATALOG_OUTPUT_LIMIT);
+        match status {
+            Ok(Some(status)) if !over_limit => break status,
+            Ok(None) if Instant::now() < deadline && !over_limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                // Terminate only the query helper we spawned, never a client.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let catalog: Value = serde_json::from_slice(&fs::read(output.path()).ok()?).ok()?;
+    find_codex_model_template(&catalog)
 }
 
 fn load_codex_model_template_static() -> Option<Value> {
@@ -2100,7 +2175,7 @@ fn codex_model_catalog_from_specs(
     json!({ "models": entries })
 }
 
-fn codex_model_catalog_from_settings(
+pub(crate) fn codex_model_catalog_from_settings(
     settings: &Value,
     config_text: &str,
     profile: CodexCatalogToolProfile,
@@ -2121,7 +2196,10 @@ fn codex_model_catalog_from_settings(
             .enumerate()
             .map(|(index, spec)| codex_vendor_catalog_model_entry(&vendor_models, spec, index))
             .collect();
-        return Ok(Some(json!({ "models": entries })));
+        return Ok(Some(workspace_reasoning_descriptions(
+            settings,
+            json!({ "models": entries }),
+        )));
     }
 
     let default_context_window =
@@ -2136,12 +2214,40 @@ fn codex_model_catalog_from_settings(
         }
         CodexCatalogToolProfile::ProxyChat => load_codex_model_catalog_template()?,
     };
-    Ok(Some(codex_model_catalog_from_specs(
-        &specs,
-        &template,
-        profile,
-        default_context_window,
+    Ok(Some(workspace_reasoning_descriptions(
+        settings,
+        codex_model_catalog_from_specs(&specs, &template, profile, default_context_window),
     )))
+}
+
+fn workspace_reasoning_descriptions(settings: &Value, mut catalog: Value) -> Value {
+    if !workspace_owns_catalog(settings) {
+        return catalog;
+    }
+    if let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models {
+            if let Some(levels) = model
+                .get_mut("supported_reasoning_levels")
+                .and_then(Value::as_array_mut)
+            {
+                for level in levels {
+                    if level.get("effort").and_then(Value::as_str) == Some("none") {
+                        level["description"] = json!("Standard mode (provider default)");
+                    }
+                }
+            }
+        }
+    }
+    catalog
+}
+
+fn workspace_owns_catalog(settings: &Value) -> bool {
+    settings
+        .get("ccSwitchWorkspace")
+        .and_then(Value::as_object)
+        .and_then(|reference| reference.get("connectionId"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
 }
 
 fn set_codex_model_catalog_json_field(
@@ -2230,7 +2336,20 @@ pub fn prepare_codex_config_text_with_model_catalog(
     let catalog_path = get_codex_model_catalog_path();
 
     if let Some(catalog) = codex_model_catalog_from_settings(settings, config_text, profile)? {
-        let config_text = set_codex_model_catalog_json_field(config_text, Some(&catalog_path))?;
+        // A workspace binding owns its active model selection. An inherited
+        // personal catalog pointer would otherwise hide the generated binding
+        // from Codex's picker even though the text probe succeeds. Only replace
+        // the pointer: the personal catalog file stays untouched, and workspace
+        // snapshots restore the previous config and managed catalog exactly.
+        let config_text = if workspace_owns_catalog(settings) {
+            let mut doc = config_text
+                .parse::<DocumentMut>()
+                .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
+            doc["model_catalog_json"] = toml_edit::value(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
+            doc.to_string()
+        } else {
+            set_codex_model_catalog_json_field(config_text, Some(&catalog_path))?
+        };
         // Disable web_search only for native gateways on the reject blacklist
         // (MiMo/LongCat/MiniMax by host or model brand; Qwen3-Coder by model).
         // Everything else — relays, DouBao, web-search-capable Qwen models,
@@ -3311,18 +3430,22 @@ mod tests {
     struct CodexLiveTestHome {
         _dir: tempfile::TempDir,
         original_test_home: Option<OsString>,
+        original_codex_home: Option<OsString>,
     }
 
     impl CodexLiveTestHome {
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("create isolated Codex live test home");
             let original_test_home = std::env::var_os("CC_SWITCH_TEST_HOME");
+            let original_codex_home = std::env::var_os("CODEX_HOME");
+            std::env::remove_var("CODEX_HOME");
             std::env::set_var("CC_SWITCH_TEST_HOME", dir.path());
             crate::settings::reload_settings().expect("reload settings for isolated test home");
 
             Self {
                 _dir: dir,
                 original_test_home,
+                original_codex_home,
             }
         }
     }
@@ -3333,8 +3456,76 @@ mod tests {
                 Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
                 None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
             }
+            match &self.original_codex_home {
+                Some(value) => std::env::set_var("CODEX_HOME", value),
+                None => std::env::remove_var("CODEX_HOME"),
+            }
             let _ = crate::settings::reload_settings();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn codex_home_env_changes_all_live_paths_and_explicit_override_wins() {
+        let home = CodexLiveTestHome::new();
+        let env_home = home._dir.path().join("env-codex");
+        fs::create_dir_all(&env_home).unwrap();
+        std::env::set_var("CODEX_HOME", &env_home);
+        assert_eq!(get_codex_config_dir(), env_home);
+        assert_eq!(get_codex_config_path(), env_home.join("config.toml"));
+        assert_eq!(get_codex_auth_path(), env_home.join("auth.json"));
+        assert_eq!(
+            get_codex_model_catalog_path(),
+            env_home.join(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
+        );
+
+        let explicit = home._dir.path().join("tool-override");
+        let mut settings = crate::settings::get_settings();
+        settings.codex_config_dir = Some(explicit.to_str().unwrap().into());
+        crate::settings::update_settings(settings).unwrap();
+        assert_eq!(get_codex_config_dir(), explicit);
+    }
+
+    #[test]
+    #[serial]
+    fn codex_home_empty_or_relative_env_uses_isolated_default() {
+        let home = CodexLiveTestHome::new();
+        for value in ["", " ", "relative-codex"] {
+            std::env::set_var("CODEX_HOME", value);
+            assert_eq!(get_codex_config_dir(), home._dir.path().join(".codex"));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn codex_home_test_sandbox_never_follows_a_host_directory() {
+        let home = CodexLiveTestHome::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::env::set_var("CODEX_HOME", outside.path());
+        assert_eq!(get_codex_config_dir(), home._dir.path().join(".codex"));
+    }
+
+    #[test]
+    fn codex_home_source_precedence_is_independent_of_process_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let explicit = home.path().join("explicit");
+        assert_eq!(
+            codex_config_dir_from_sources(home.path(), None, external.path().to_str()),
+            external.path()
+        );
+        assert_eq!(
+            codex_config_dir_from_sources(
+                home.path(),
+                Some(explicit.clone()),
+                external.path().to_str()
+            ),
+            explicit
+        );
+        assert_eq!(
+            codex_config_dir_from_sources(home.path(), None, None),
+            home.path().join(".codex")
+        );
     }
 
     #[derive(Debug, PartialEq)]
@@ -5430,6 +5621,128 @@ web_search = "disabled"
                 .collect::<Vec<_>>(),
             ["debug", "models", "--bundled"]
         );
+    }
+
+    fn slow_catalog_fixture_command() -> Command {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Milliseconds 400",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("0.4");
+            command
+        };
+        command.stdin(Stdio::null());
+        command
+    }
+
+    fn catalog_fixture_output_command(path: &Path) -> Command {
+        #[cfg(windows)]
+        let command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Content -Raw -LiteralPath $env:CC_SWITCH_CATALOG_FIXTURE",
+            ]);
+            command.env("CC_SWITCH_CATALOG_FIXTURE", path);
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut command = Command::new("/bin/cat");
+            command.arg(path);
+            command
+        };
+        command
+    }
+
+    #[test]
+    fn catalog_query_bounds_slow_cli_and_allows_static_fallback() {
+        let mut command = slow_catalog_fixture_command();
+        let started = Instant::now();
+        let result =
+            query_codex_catalog_template(&mut command, started + Duration::from_millis(50));
+        assert!(result.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "slow CLI must not block fallback"
+        );
+        assert!(load_codex_model_template_static().is_some());
+    }
+
+    #[test]
+    fn catalog_query_accepts_large_valid_output_without_pipe_deadlock() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let catalog = json!({"models":[{"slug":CODEX_MODEL_CATALOG_TEMPLATE_SLUG,"base_instructions":"x".repeat(256 * 1024)}]});
+        fs::write(file.path(), serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let mut command = catalog_fixture_output_command(file.path());
+        let template =
+            query_codex_catalog_template(&mut command, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(template["slug"], CODEX_MODEL_CATALOG_TEMPLATE_SLUG);
+        assert_eq!(
+            template["base_instructions"].as_str().unwrap().len(),
+            256 * 1024
+        );
+    }
+
+    #[test]
+    fn catalog_query_rejects_invalid_output_and_failed_cli() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), b"not json").unwrap();
+        let mut invalid = catalog_fixture_output_command(file.path());
+        assert!(query_codex_catalog_template(
+            &mut invalid,
+            Instant::now() + Duration::from_secs(5)
+        )
+        .is_none());
+        #[cfg(windows)]
+        let mut failed = {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C", "exit", "/b", "1"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut failed = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "exit 1"]);
+            command
+        };
+        assert!(
+            query_codex_catalog_template(&mut failed, Instant::now() + Duration::from_secs(5))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn catalog_query_candidates_share_one_timeout_budget() {
+        let mut launches = 0;
+        let started = Instant::now();
+        let result = query_codex_catalog_candidates(
+            (0..10).map(|i| PathBuf::from(i.to_string())),
+            Duration::from_millis(50),
+            |_| {
+                launches += 1;
+                slow_catalog_fixture_command()
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            launches, 1,
+            "later candidates must not get fresh timeout budgets"
+        );
+        assert!(started.elapsed() < Duration::from_millis(300));
     }
 
     #[test]

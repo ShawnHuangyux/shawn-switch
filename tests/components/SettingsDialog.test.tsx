@@ -273,6 +273,75 @@ describe("SettingsPage Component", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows the remaining settings tabs without an authentication entry", async () => {
+    renderSettingsPage();
+
+    for (const label of [
+      "settings.tabGeneral",
+      "settings.tabProxy",
+      "settings.tabAdvanced",
+      "common.about",
+    ]) {
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    }
+    expect(
+      screen.queryByRole("button", { name: "settings.tabAuth" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("tab-auth")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(settingsApi.listCodexAuthBackups).toHaveBeenCalled(),
+    );
+  });
+
+  it.each(["auth", "unknown"])(
+    "opens general settings for the unsupported %s tab",
+    async (defaultTab) => {
+      renderSettingsPage({ defaultTab });
+
+      expect(screen.getByText("language:zh")).toBeInTheDocument();
+      expect(screen.queryByTestId("tab-auth")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(settingsApi.listCodexAuthBackups).toHaveBeenCalled(),
+      );
+    },
+  );
+
+  it.each(["proxy", "advanced", "about"])(
+    "keeps the supported %s tab directly accessible",
+    (defaultTab) => {
+      renderSettingsPage({ defaultTab });
+
+      expect(screen.getByTestId(`tab-${defaultTab}`)).toBeInTheDocument();
+      expect(screen.queryByTestId("tab-general")).not.toBeInTheDocument();
+    },
+  );
+
+  it("restores the previous general setting and reports an autosave failure", async () => {
+    settingsMock.autoSaveSettings.mockRejectedValueOnce(
+      new Error("save failed"),
+    );
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    try {
+      renderSettingsPage();
+      fireEvent.click(screen.getByText("change-language"));
+
+      await waitFor(() => {
+        expect(toastErrorMock).toHaveBeenCalledWith(
+          "settings.saveFailedGeneric",
+        );
+      });
+      expect(settingsMock.updateSettings.mock.calls).toEqual([
+        [{ language: "en" }],
+        [{ language: "zh" }],
+      ]);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it("should not render form content when loading", () => {
     settingsMock = createSettingsMock({ settings: null, isLoading: true });
 

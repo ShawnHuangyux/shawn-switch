@@ -35,7 +35,12 @@ pub fn get_providers(
 ) -> Result<IndexMap<String, Provider>, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     ensure_app_active(&app_type)?;
-    ProviderService::list(state.inner(), app_type).map_err(|e| e.to_string())
+    let mut providers =
+        ProviderService::list(state.inner(), app_type).map_err(|e| e.to_string())?;
+    for provider in providers.values_mut() {
+        crate::services::workspace::redact_provider(provider);
+    }
+    Ok(providers)
 }
 
 #[tauri::command]
@@ -73,6 +78,9 @@ pub async fn update_provider(
     provider: Provider,
     #[allow(non_snake_case)] originalId: Option<String>,
 ) -> Result<bool, String> {
+    if crate::services::workspace::is_workspace_provider(&provider) {
+        return Err("共享字段请在公司连接工作台修改；不能在高级供应商编辑器覆盖共享凭据".into());
+    }
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     ensure_app_active(&app_type)?;
     tauri::async_runtime::spawn_blocking(move || {

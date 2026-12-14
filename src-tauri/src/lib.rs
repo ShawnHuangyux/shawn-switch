@@ -13,6 +13,7 @@ mod database;
 mod deeplink;
 mod error;
 mod grok_config;
+mod hermes_config;
 mod init_status;
 mod lightweight;
 #[cfg(target_os = "linux")]
@@ -994,7 +995,16 @@ pub fn run() {
                 initialize_common_config_snippets(&state);
 
                 // 检查 settings 表中的代理状态，自动恢复代理服务
+                if let Err(e)=services::workspace::recover_interrupted(&state.db) {
+                    log::error!("业务工作台恢复检查失败: {e}");
+                }
                 restore_proxy_state_on_startup(&state).await;
+                if let Err(e)=services::workspace::resume_desktop_after_startup(&state).await {
+                    log::error!("恢复业务工作台 Desktop 绑定失败: {e}");
+                }
+                if let Err(e)=services::workspace::reconcile_after_startup(&state).await {
+                    log::error!("核对业务工作台生效配置失败: {e}");
+                }
 
                 // Periodic backup check (on startup)
                 if let Err(e) = state.db.periodic_backup_if_needed() {
@@ -1079,6 +1089,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::workspace_status,
+            commands::workspace_reliability,
+            commands::workspace_save_connection,
+            commands::workspace_models,
+            commands::workspace_validate,
+            commands::workspace_activate,
+            commands::workspace_run,
+            commands::workspace_cancel,
+            commands::workspace_launch,
+            commands::workspace_restore,
+            commands::workspace_diagnostics,
             commands::get_providers,
             commands::get_current_provider,
             commands::add_provider,
@@ -1109,6 +1130,7 @@ pub fn run() {
             commands::read_live_provider_settings,
             commands::get_settings,
             commands::save_settings,
+            commands::set_window_preference,
             commands::has_codex_unify_history_backup,
             commands::restore_codex_unified_history,
             commands::list_codex_auth_backups,
@@ -1424,6 +1446,9 @@ pub fn run() {
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<store::AppState>() {
         let proxy_service = &state.proxy_service;
+        if let Err(e) = services::workspace::suspend_desktop_before_exit(&state).await {
+            log::error!("退出时安全恢复 Desktop 配置失败: {e}");
+        }
 
         // 退出时也需要兜底：代理可能已崩溃/未运行，但 Live 接管残留仍在（占位符/备份）。
         let has_backups = match state.db.has_any_live_backup().await {
@@ -1507,11 +1532,10 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) {
     let apps_to_restore = enabled_proxy_apps_on_startup(&state.db).await;
 
     if apps_to_restore.is_empty() {
-        log::debug!("启动时无需恢复代理状态");
-        return;
+        log::debug!("启动时无需恢复 CLI 代理接管状态");
+    } else {
+        log::info!("检测到上次代理状态需要恢复，应用列表: {apps_to_restore:?}");
     }
-
-    log::info!("检测到上次代理状态需要恢复，应用列表: {apps_to_restore:?}");
 
     // 逐个恢复接管状态
     for app_type in apps_to_restore {
@@ -1535,6 +1559,25 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) {
                 }
             }
         }
+    }
+
+    // Desktop uses the shared gateway, not CLI takeover. Restore after all CLI
+    // compensation so a failed CLI cannot tear down Desktop's service.
+    match crate::claude_desktop_config::requires_local_gateway(&state.db) {
+        Ok(true) => match state.proxy_service.start().await {
+            Ok(_) => log::info!("✓ 已恢复 Claude Desktop 的本地网关"),
+            Err(e) => log::error!("✗ 恢复 Claude Desktop 本地网关失败，需修复: {e}"),
+        },
+        Ok(false) => {}
+        Err(e) => log::error!("检查 Claude Desktop 本地网关需求失败: {e}"),
+    }
+    match crate::hermes_config::requires_local_gateway(&state.db) {
+        Ok(true) => match state.proxy_service.start().await {
+            Ok(_) => log::info!("已恢复 Hermes 本地网关"),
+            Err(e) => log::error!("恢复 Hermes 网关失败，需修复: {e}"),
+        },
+        Ok(false) => {}
+        Err(e) => log::error!("检查 Hermes 网关需求失败: {e}"),
     }
 }
 

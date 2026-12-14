@@ -27,6 +27,11 @@ pub fn get_app_config_dir_override() -> Option<PathBuf> {
 }
 
 fn read_override_from_store(app: &tauri::AppHandle) -> Option<PathBuf> {
+    // Isolated native verification must not load a real user's external DB
+    // directory from the per-bundle Tauri store.
+    if std::env::var_os("CC_SWITCH_TEST_HOME").is_some() {
+        return None;
+    }
     let store = match app.store_builder("app_paths.json").build() {
         Ok(store) => store,
         Err(e) => {

@@ -77,6 +77,9 @@ pub(crate) use lock_conn;
 ///
 /// 使用 Mutex 包装 Connection 以支持在多线程环境（如 Tauri State）中共享。
 /// rusqlite::Connection 本身不是 Sync 的，因此需要这层包装。
+#[cfg(test)]
+mod workspace_security_tests;
+
 pub struct Database {
     pub(crate) conn: Mutex<Connection>,
 }
@@ -95,6 +98,12 @@ impl Database {
         }
 
         let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| AppError::io(&db_path, e))?;
+        }
 
         // 启用外键约束
         conn.execute("PRAGMA foreign_keys = ON;", [])

@@ -96,19 +96,25 @@ impl RequestContext {
         let start_time = Instant::now();
 
         // 从数据库读取应用级代理配置（per-app）
-        let app_config = state
+        let mut app_config = state
             .db
             .get_proxy_config_for_app(app_type_str)
             .await
             .map_err(|e| ProxyError::DatabaseError(e.to_string()))?;
 
         // 从数据库读取整流器配置
-        let rectifier_config = state.db.get_rectifier_config().unwrap_or_default();
+        let mut rectifier_config = state.db.get_rectifier_config().unwrap_or_default();
         let optimizer_config = state.db.get_optimizer_config().unwrap_or_default();
         let copilot_optimizer_config = state.db.get_copilot_optimizer_config().unwrap_or_default();
 
+        // The workspace binding is persisted in the database projection. The
+        // legacy settings pointer can still name the provider selected on the
+        // advanced page, so use the same effective-current resolver as the
+        // router instead of feeding failover/UI bookkeeping a stale ID.
         let current_provider_id =
-            crate::settings::get_current_provider(&app_type).unwrap_or_default();
+            crate::settings::get_effective_current_provider(&state.db, &app_type)
+                .map_err(|e| ProxyError::DatabaseError(e.to_string()))?
+                .unwrap_or_default();
 
         // 从请求体提取模型名称
         let request_model = body
@@ -147,6 +153,32 @@ impl RequestContext {
             .first()
             .cloned()
             .ok_or(ProxyError::NoAvailableProvider)?;
+
+        if crate::services::workspace::is_workspace_provider(&provider) {
+            let policy =
+                crate::services::workspace::policy_for_provider(&state.db, app_type_str, &provider)
+                    .map_err(|e| ProxyError::DatabaseError(e.to_string()))?
+                    .unwrap_or_default();
+            app_config.max_ladder_depth = policy
+                .chains
+                .iter()
+                .map(|c| c.fallback_models.len())
+                .max()
+                .unwrap_or(0) as u32;
+            app_config.max_total_attempts = policy
+                .chains
+                .iter()
+                .map(|c| c.fallback_models.len() + 1)
+                .max()
+                .unwrap_or(1) as u32;
+            app_config.model_fallback_budget_seconds = 0;
+            app_config.timeout_triggers_model_fallback = policy.is_effective();
+            app_config.model_fallback_ladder = policy;
+            // Workspace failover is model-local; provider failover stays disabled.
+            rectifier_config.request_media_fallback = false;
+            rectifier_config.request_media_heuristic = false;
+            app_config.auto_failover_enabled = false;
+        }
 
         log::debug!(
             "[{}] Provider: {}, model: {}, failover chain: {} providers, session: {}",
@@ -199,28 +231,31 @@ impl RequestContext {
     ///
     /// 配置生效规则：
     /// - 故障转移开启：超时配置正常生效（0 表示禁用超时）
-    /// - 故障转移关闭：非流式与静默期超时传入 0；首字节配置原样传给
-    ///   RequestForwarder，由其在有效模型降级链存在时启用。
+    /// - 故障转移关闭：模型降级仍可独立启用非流式/首包超时；
+    ///   已提交给客户端的流不重试，静默期超时仍按原规则处理。
     pub fn create_forwarder(&self, state: &ProxyState) -> RequestForwarder {
-        let (non_streaming_timeout, idle_timeout) = if self.app_config.auto_failover_enabled {
-            // 故障转移开启：使用配置的值（0 = 禁用超时）
-            (
-                self.app_config.non_streaming_timeout as u64,
-                self.app_config.streaming_idle_timeout as u64,
-            )
+        let model_timeout_enabled = self.app_config.timeout_triggers_model_fallback
+            && self.app_config.max_ladder_depth > 0
+            && self.app_config.model_fallback_ladder.is_effective()
+            && self.providers.iter().any(|provider| {
+                super::model_fallback::provider_supports_model_fallback(&self.app_type, provider)
+            });
+        let non_streaming_timeout =
+            if self.app_config.auto_failover_enabled || model_timeout_enabled {
+                self.app_config.non_streaming_timeout as u64
+            } else {
+                0
+            };
+        let idle_timeout = if self.app_config.auto_failover_enabled {
+            self.app_config.streaming_idle_timeout as u64
         } else {
-            // 故障转移关闭：不启用超时配置
-            log::debug!(
-                "[{}] Failover disabled, timeout configs are bypassed",
-                self.tag
-            );
-            (0, 0)
+            0
         };
         // Keep the configured first-byte timeout available for model fallback even
         // when provider failover is off. RequestForwarder applies the effective gate.
         let first_byte_timeout = self.app_config.streaming_first_byte_timeout as u64;
 
-        // 故障转移关闭时强制 max_retries=0（仅尝试 1 个 provider），与「不超时 + 不切换」语义一致。
+        // 故障转移关闭时仅尝试 1 个 provider；模型降级仍在该 provider 内生效。
         let max_retries = if self.app_config.auto_failover_enabled {
             self.app_config.max_retries
         } else {

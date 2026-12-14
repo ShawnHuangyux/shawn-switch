@@ -24,7 +24,7 @@ const requiredKeys = [
   "xaiOauth.loginRequired",
   "managedAuth.selectedAccountNeedsReauth",
   "managedAuth.selectedAccountUnavailable",
-  "settings.authCenter.xaiOauthDescription",
+  "managedAuth.accountManagementTitle",
 ] as const;
 
 type TranslationTree = Record<string, unknown>;

@@ -1,3 +1,4 @@
+import { BusinessWorkspace } from "@/components/workspace/BusinessWorkspace";
 import { useEffect, useMemo, useState, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence } from "framer-motion";
@@ -84,7 +85,7 @@ const getInitialView = (): View => {
   return "providers";
 };
 
-function App() {
+export function LegacyApp() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
 
@@ -192,21 +193,6 @@ function App() {
       unsubscribe?.();
     };
   }, [activeApp, queryClient, refetch]);
-
-  // 模型降级是静默的质量损失：用户拿到的是更差模型的回答却毫无察觉，
-  // 在长 agentic loop 里代价尤其高。事后的健康度面板不够，必须当场提示。
-  useTauriEvent<ModelFallbackAppliedEvent>(
-    "model-fallback-applied",
-    (event) => {
-      toast.warning(
-        t("proxy.modelFallback.applied", {
-          provider: event.providerName || event.providerId,
-          fromModel: event.fromModel ?? "?",
-          toModel: event.toModel,
-        }),
-      );
-    },
-  );
 
   useTauriEvent<{ appType: string; providerName: string }>(
     "proxy-official-warning",
@@ -802,9 +788,35 @@ function App() {
         onCancel={() => setConfirmProvider(null)}
       />
 
-      <DeepLinkImportDialog />
       <FirstRunNoticeDialog />
     </div>
+  );
+}
+
+function App() {
+  const { t } = useTranslation();
+  // Fallback warnings belong to the mounted entry, including the company
+  // workspace where users configure and run the fallback policy.
+  useTauriEvent<ModelFallbackAppliedEvent>(
+    "model-fallback-applied",
+    (event) => {
+      toast.warning(
+        t("proxy.modelFallback.applied", {
+          provider: event.providerName || event.providerId,
+          fromModel: event.fromModel ?? "?",
+          toModel: event.toModel,
+        }),
+      );
+    },
+  );
+  // The company workspace is the only supported user-facing entry point.
+  // Legacy provider/settings code remains available internally for migration
+  // and restore, but is no longer reachable from the basic-user UI.
+  return (
+    <>
+      <DeepLinkImportDialog />
+      <BusinessWorkspace />
+    </>
   );
 }
 

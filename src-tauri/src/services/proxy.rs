@@ -1333,9 +1333,16 @@ impl ProxyService {
         if !any_enabled {
             let _ = self.db.set_live_takeover_active(false).await;
 
-            if self.is_running().await {
-                // 此时没有任何 app 处于接管状态，停止服务即可
-                let _ = self.stop().await;
+            // Desktop gateway demand is independent of CLI live takeover.
+            // On resolution errors retain the running service rather than break
+            // another client's connection, and surface the failed operation.
+            let desktop_needs_gateway =
+                crate::claude_desktop_config::requires_local_gateway(&self.db)
+                    .map_err(|e| format!("检查 Desktop 网关需求失败: {e}"))?;
+            let hermes_needs_gateway = crate::hermes_config::requires_local_gateway(&self.db)
+                .map_err(|e| format!("检查 Hermes 网关需求失败: {e}"))?;
+            if !desktop_needs_gateway && !hermes_needs_gateway && self.is_running().await {
+                self.stop().await?;
             }
         }
 
@@ -2824,6 +2831,30 @@ impl ProxyService {
                 }
             }
         }
+        // Retain user preferences and inactive profile definitions, but never
+        // inherit an active route or credential from the outgoing provider.
+        // Absence is meaningful: an official provider can omit model_provider,
+        // and an old profile selector would override the new root-level route.
+        for (key, item) in existing_doc.iter() {
+            let is_route = matches!(
+                key,
+                "model"
+                    | "model_provider"
+                    | "model_providers"
+                    | "profile"
+                    | "base_url"
+                    | "chatgpt_base_url"
+                    | "wire_api"
+                    | "experimental_bearer_token"
+                    | "requires_openai_auth"
+                    | "env_key"
+                    | "http_headers"
+                    | "env_http_headers"
+            );
+            if !is_route && target_doc.get(key).is_none() {
+                target_doc[key] = item.clone();
+            }
+        }
 
         target_obj.insert("config".to_string(), json!(target_doc.to_string()));
         Ok(())
@@ -3774,6 +3805,267 @@ mod tests {
                 None => env::remove_var("CC_SWITCH_TEST_HOME"),
             }
         }
+    }
+
+    #[test]
+    fn codex_user_config_merge_does_not_reactivate_the_previous_provider_route() {
+        let existing = json!({"config": r#"
+model = "old-model"
+model_provider = "old-vendor"
+profile = "old-work"
+base_url = "https://old.example.invalid/v1"
+experimental_bearer_token = "fake-old-key"
+theme = "dark"
+[model_providers.old-vendor]
+base_url = "https://old.example.invalid/v1"
+[profiles.old-work]
+model_provider = "old-vendor"
+model = "old-model"
+[projects.example]
+trust_level = "trusted"
+"#});
+        for target in [
+            "model = 'new-model'\n",
+            "model = 'new-model'\nmodel_provider = 'company_workspace'\n[model_providers.company_workspace]\nbase_url = 'https://new.example.invalid/v1'\n",
+        ] {
+            let mut settings = json!({"config": target});
+            ProxyService::preserve_toml_mcp_servers_from_existing_config(&mut settings, &existing)
+                .expect("merge user settings");
+            let merged: toml::Value = settings["config"].as_str().unwrap().parse().unwrap();
+            assert_eq!(merged["theme"].as_str(), Some("dark"));
+            assert_eq!(merged["projects"]["example"]["trust_level"].as_str(), Some("trusted"));
+            assert_eq!(merged["profiles"]["old-work"]["model"].as_str(), Some("old-model"));
+            assert_eq!(merged["model"].as_str(), Some("new-model"));
+            for key in ["profile", "base_url", "experimental_bearer_token"] {
+                assert!(merged.get(key).is_none(), "must not inherit active route key {key}");
+            }
+            let expected: toml::Value = target.parse().unwrap();
+            assert_eq!(merged.get("model_provider"), expected.get("model_provider"));
+            assert_eq!(merged.get("model_providers"), expected.get("model_providers"));
+        }
+    }
+
+    fn seed_desktop_provider(db: &Database, id: &str, mode: crate::provider::ClaudeDesktopMode) {
+        let mut provider = Provider::with_id(
+            id.into(),
+            "Test Desktop".into(),
+            json!({"env": {"ANTHROPIC_AUTH_TOKEN": "fake-test-key", "ANTHROPIC_BASE_URL": "https://example.invalid/v1"}}),
+            None,
+        );
+        provider.meta = Some(ProviderMeta {
+            claude_desktop_mode: Some(mode),
+            ..Default::default()
+        });
+        db.save_provider("claude-desktop", &provider)
+            .expect("save desktop provider");
+        db.set_current_provider("claude-desktop", id)
+            .expect("set desktop provider");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn desktop_only_startup_restores_real_gateway_without_cli_takeover() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload isolated settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        use_ephemeral_proxy_port(&db).await;
+        seed_desktop_provider(
+            &db,
+            "desktop-proxy",
+            crate::provider::ClaudeDesktopMode::Proxy,
+        );
+        let state = crate::store::AppState::new(db.clone());
+        crate::restore_proxy_state_on_startup(&state).await;
+        let running = state.proxy_service.is_running().await;
+        let config = db.get_proxy_config().await.expect("read proxy config");
+        let reachable = tokio::net::TcpStream::connect(("127.0.0.1", config.listen_port))
+            .await
+            .is_ok();
+        if running {
+            state.proxy_service.stop().await.expect("stop test server");
+        }
+        assert!(running, "Desktop-only startup must restore the gateway");
+        assert!(
+            reachable,
+            "restored gateway must accept real TCP connections"
+        );
+        for app in ["claude", "codex", "claude-desktop"] {
+            assert!(
+                !db.get_proxy_config_for_app(app)
+                    .await
+                    .expect("read app config")
+                    .enabled
+            );
+            assert!(db
+                .get_live_backup(app)
+                .await
+                .expect("read backup")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn desktop_startup_respects_effective_provider_and_non_proxy_modes() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload isolated settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        use_ephemeral_proxy_port(&db).await;
+        let state = crate::store::AppState::new(db.clone());
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            !state.proxy_service.is_running().await,
+            "no current provider needs no service"
+        );
+        seed_desktop_provider(&db, "proxy", crate::provider::ClaudeDesktopMode::Proxy);
+        seed_desktop_provider(&db, "direct", crate::provider::ClaudeDesktopMode::Direct);
+        crate::settings::set_current_provider(&AppType::ClaudeDesktop, Some("direct"))
+            .expect("set local provider");
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            !state.proxy_service.is_running().await,
+            "Direct must not start service"
+        );
+        seed_desktop_provider(
+            &db,
+            crate::database::CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID,
+            crate::provider::ClaudeDesktopMode::Proxy,
+        );
+        crate::settings::set_current_provider(&AppType::ClaudeDesktop, None)
+            .expect("clear local provider");
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            !state.proxy_service.is_running().await,
+            "official must not start service even with Proxy metadata"
+        );
+        db.set_current_provider("claude-desktop", "direct")
+            .expect("set DB direct");
+        crate::settings::set_current_provider(&AppType::ClaudeDesktop, Some("proxy"))
+            .expect("set local proxy");
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            state.proxy_service.is_running().await,
+            "local selection overrides DB selection"
+        );
+        state.proxy_service.stop().await.expect("stop test server");
+        db.set_current_provider("claude-desktop", "proxy")
+            .expect("set DB proxy");
+        crate::settings::set_current_provider(&AppType::ClaudeDesktop, Some("missing"))
+            .expect("set stale local ID");
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            state.proxy_service.is_running().await,
+            "stale selection falls back to DB"
+        );
+        state.proxy_service.stop().await.expect("stop test server");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[serial]
+    async fn desktop_startup_port_conflict_keeps_provider_and_profile_untouched() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload isolated settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy port");
+        let mut config = db.get_proxy_config().await.expect("read proxy config");
+        config.listen_port = listener.local_addr().expect("local addr").port();
+        db.update_proxy_config(config)
+            .await
+            .expect("set occupied port");
+        seed_desktop_provider(&db, "proxy", crate::provider::ClaudeDesktopMode::Proxy);
+        let library = crate::claude_desktop_config::get_config_library_path()
+            .expect("resolve real profile path");
+        std::fs::create_dir_all(&library).expect("create isolated profile directory");
+        let sentinel = library.join(format!("{}.json", crate::claude_desktop_config::PROFILE_ID));
+        std::fs::write(
+            &sentinel,
+            b"{\"inferenceGatewayBaseUrl\":\"http://127.0.0.1:45678\"}",
+        )
+        .expect("seed real profile");
+        let original = std::fs::read(&sentinel).expect("read original profile");
+        let state = crate::store::AppState::new(db.clone());
+        crate::restore_proxy_state_on_startup(&state).await;
+        assert!(
+            !state.proxy_service.is_running().await,
+            "port conflict cannot report a running gateway"
+        );
+        assert_eq!(
+            db.get_current_provider("claude-desktop")
+                .expect("read provider"),
+            Some("proxy".into())
+        );
+        assert!(db
+            .get_provider_by_id("proxy", "claude-desktop")
+            .expect("read provider")
+            .is_some());
+        assert_eq!(
+            std::fs::read(sentinel).expect("read real profile"),
+            original
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn desktop_gateway_survives_disabling_last_cli_takeover() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload isolated settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        use_ephemeral_proxy_port(&db).await;
+        seed_desktop_provider(
+            &db,
+            "desktop-proxy",
+            crate::provider::ClaudeDesktopMode::Proxy,
+        );
+        let service = ProxyService::new(db.clone());
+        let cli = Provider::with_id(
+            "cli".into(),
+            "CLI".into(),
+            json!({"env": {
+                "ANTHROPIC_API_KEY": "fake-cli-key", "ANTHROPIC_BASE_URL": "https://example.invalid"
+            }}),
+            None,
+        );
+        db.save_provider("claude", &cli).expect("save CLI provider");
+        db.set_current_provider("claude", "cli")
+            .expect("set CLI provider");
+        service
+            .write_claude_live(&cli.settings_config)
+            .expect("seed CLI live config");
+        service
+            .set_takeover_for_app("claude", true)
+            .await
+            .expect("enable CLI takeover");
+        service
+            .set_takeover_for_app("claude", false)
+            .await
+            .expect("disable CLI takeover");
+        let running = service.is_running().await;
+        let config = db.get_proxy_config().await.expect("read proxy config");
+        let reachable = tokio::net::TcpStream::connect(("127.0.0.1", config.listen_port))
+            .await
+            .is_ok();
+        if running {
+            service.stop().await.expect("stop test server");
+        }
+        assert!(
+            running,
+            "Desktop demand must keep the shared gateway running"
+        );
+        assert!(reachable, "Desktop gateway must remain reachable");
+        assert!(
+            !db.get_proxy_config_for_app("claude")
+                .await
+                .expect("read CLI config")
+                .enabled
+        );
+        assert!(db
+            .get_live_backup("claude")
+            .await
+            .expect("read backup")
+            .is_none());
     }
 
     fn assert_env_str(env: &Map<String, Value>, key: &str, expected: Option<&str>) {

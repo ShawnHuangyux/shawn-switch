@@ -217,7 +217,7 @@ pub struct ModelFallbackChain {
 pub struct ModelFallbackPolicy {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub chains: Vec<ModelFallbackChain>,
 }
 

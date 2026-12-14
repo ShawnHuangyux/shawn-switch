@@ -31,6 +31,13 @@ export const settingsApi = {
     return await invoke("get_settings");
   },
 
+  async setWindowPreference(
+    field: "minimizeToTrayOnClose" | "silentStartup",
+    enabled: boolean,
+  ): Promise<void> {
+    await invoke("set_window_preference", { field, enabled });
+  },
+
   async save(settings: Settings): Promise<boolean> {
     return await invoke("save_settings", { settings });
   },

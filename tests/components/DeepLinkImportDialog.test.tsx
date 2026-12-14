@@ -1,7 +1,16 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DeepLinkImportDialog } from "@/components/DeepLinkImportDialog";
+import { toast } from "sonner";
+import { deeplinkApi } from "@/lib/api/deeplink";
+import { workspaceApi } from "@/lib/api/workspace";
 import { emitTauriEvent } from "../msw/tauriMocks";
 
 vi.mock("@/components/ui/dialog", () => ({
@@ -62,4 +71,37 @@ describe("DeepLinkImportDialog", () => {
     expect(screen.queryByText("user-12345")).not.toBeInTheDocument();
     expect(screen.queryByText("脚本代码")).not.toBeInTheDocument();
   });
+});
+
+it("warns when the provider was imported but the workspace rejects its endpoint", async () => {
+  const imported = vi
+    .spyOn(deeplinkApi, "importFromDeeplink")
+    .mockResolvedValue({ type: "provider", id: "imported" });
+  const save = vi
+    .spyOn(workspaceApi, "save")
+    .mockRejectedValue(new Error("invalid base URL"));
+  const warning = vi.spyOn(toast, "warning").mockReturnValue("warning");
+  const success = vi.spyOn(toast, "success").mockReturnValue("success");
+  try {
+    render(<DeepLinkImportDialog />, { wrapper: Wrapper });
+    act(() =>
+      emitTauriEvent("deeplink-import", {
+        version: "v1",
+        resource: "provider",
+        app: "codex",
+        name: "Imported",
+        endpoint: "https://example.com/v1?region=west",
+        apiKey: "fixture",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "deeplink.import" }),
+    );
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(imported).toHaveBeenCalledOnce();
+    await waitFor(() => expect(warning).toHaveBeenCalledOnce());
+    expect(success).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

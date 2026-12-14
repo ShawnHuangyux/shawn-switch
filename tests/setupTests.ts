@@ -24,6 +24,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem("cc-switch-workspace-drafts-v1");
   resetProviderState();
   server.resetHandlers();
   vi.clearAllMocks();

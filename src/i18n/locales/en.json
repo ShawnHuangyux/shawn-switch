@@ -224,17 +224,8 @@
   "settings": {
     "title": "Settings",
     "tabGeneral": "General",
-    "tabAuth": "Auth",
     "tabAdvanced": "Advanced",
     "tabProxy": "Routing",
-    "authCenter": {
-      "title": "OAuth Authentication Center",
-      "description": "Use your other subscriptions in Claude Code — please be mindful of compliance risks.",
-      "beta": "Beta",
-      "copilotDescription": "Manage GitHub Copilot accounts",
-      "codexOauthDescription": "Manage ChatGPT accounts",
-      "xaiOauthDescription": "Manage xAI / Grok accounts"
-    },
     "advanced": {
       "configDir": {
         "title": "Configuration Directory",
@@ -656,6 +647,7 @@
     "loginRequired": "Sign in to an xAI account first"
   },
   "managedAuth": {
+    "accountManagementTitle": "{{provider}} Account Management",
     "accountRemoved": "Account removed",
     "selectedAccountNeedsReauth": "The linked account is missing or needs you to sign in again",
     "selectedAccountUnavailable": "The linked account is missing or needs you to sign in again. Select another account."
@@ -797,6 +789,8 @@
     "parseError": "Failed to parse deep link",
     "importSuccess": "Import successful",
     "importSuccessDescription": "Provider \"{{name}}\" has been successfully imported",
+    "workspaceImportFailed": "Provider imported, but the workspace connection could not be added",
+    "workspaceImportHint": "Check the service URL, then add the connection manually in the workspace.",
     "importError": "Failed to import",
     "configSource": "Config Source",
     "configEmbedded": "Embedded Config",

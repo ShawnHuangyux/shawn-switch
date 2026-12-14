@@ -2582,6 +2582,24 @@ wire_api = "responses"
 }
 
 impl ProviderService {
+    fn ensure_ordinary_provider_write(
+        state: &AppState,
+        app_type: &AppType,
+        stored_id: &str,
+        incoming: &Provider,
+    ) -> Result<(), AppError> {
+        if incoming.settings_config.get("ccSwitchWorkspace").is_some()
+            || state
+                .db
+                .provider_is_workspace_owned(app_type.as_str(), stored_id)?
+        {
+            return Err(AppError::Conflict(
+                "共享字段请在公司连接工作台修改；不能在高级供应商编辑器覆盖共享凭据".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn managed_codex_oauth_account_id(provider: &Provider) -> Option<String> {
         provider
             .meta
@@ -2873,10 +2891,12 @@ impl ProviderService {
         provider: Provider,
         add_to_live: bool,
     ) -> Result<bool, AppError> {
+        let _client_config = crate::services::workspace::ordinary_config_guard()?;
         if app_type.is_retired() {
             return Err(retired_app_error(&app_type));
         }
 
+        Self::ensure_ordinary_provider_write(state, &app_type, &provider.id, &provider)?;
         let mut provider = provider;
         // Normalize Claude model keys
         Self::normalize_provider_if_claude(&app_type, &mut provider);
@@ -2990,12 +3010,17 @@ impl ProviderService {
         original_id: Option<&str>,
         provider: Provider,
     ) -> Result<bool, AppError> {
+        let _client_config = crate::services::workspace::ordinary_config_guard()?;
         if app_type.is_retired() {
             return Err(retired_app_error(&app_type));
         }
 
         let mut provider = provider;
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
+        Self::ensure_ordinary_provider_write(state, &app_type, &original_id, &provider)?;
+        if original_id != provider.id {
+            Self::ensure_ordinary_provider_write(state, &app_type, &provider.id, &provider)?;
+        }
         let provider_id_changed = original_id != provider.id;
         // Serialize the read/decide/commit window for every Codex update. We do
         // not yet know whether the stored row is managed (the request may be an
@@ -3356,6 +3381,7 @@ impl ProviderService {
     ///    d. Write target provider config to live files
     ///    e. Sync MCP configuration
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
+        let _client_config = crate::services::workspace::ordinary_config_guard()?;
         if app_type.is_retired() {
             return Err(retired_app_error(&app_type));
         }

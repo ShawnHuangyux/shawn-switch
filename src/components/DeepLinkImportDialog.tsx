@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { DeepLinkImportRequest, deeplinkApi } from "@/lib/api/deeplink";
+import { workspaceApi } from "@/lib/api/workspace";
 import { parseDeepLinkConfigPreview } from "@/utils/deepLinkConfigPreview";
 import {
   Dialog,
@@ -90,6 +91,45 @@ export function DeepLinkImportDialog() {
         await queryClient.invalidateQueries({
           queryKey: ["providers", request.app],
         });
+        const primaryEndpoint = request.endpoint
+          ?.split(",")
+          .map((item) => item.trim())
+          .find(Boolean);
+        if (primaryEndpoint) {
+          try {
+            const saved = await workspaceApi.save(
+              {
+                name: request.name || "导入连接",
+                baseUrl: primaryEndpoint,
+                apiKey: request.apiKey?.trim() || undefined,
+                protocol: request.app === "codex" ? "responses" : "messages",
+              },
+              null,
+            );
+            window.dispatchEvent(
+              new CustomEvent("ccswitch:workspace-deeplink-imported", {
+                detail: {
+                  connectionId: saved.id,
+                  app: request.app,
+                  model:
+                    request.model ||
+                    request.sonnetModel ||
+                    request.opusModel ||
+                    request.haikuModel ||
+                    "",
+                },
+              }),
+            );
+          } catch {
+            toast.warning(t("deeplink.workspaceImportFailed"), {
+              description: t("deeplink.workspaceImportHint"),
+              duration: 8000,
+              closeButton: true,
+            });
+            setIsOpen(false);
+            return;
+          }
+        }
       }
       toast.success(t("deeplink.importSuccess"), {
         description: t("deeplink.importSuccessDescription", {

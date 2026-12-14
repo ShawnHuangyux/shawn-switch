@@ -292,6 +292,11 @@ impl ProxyServer {
         Router::new()
             // 健康检查
             .route("/health", get(handlers::health_check))
+            .route(
+                "/hermes/v1/responses",
+                post(handlers::handle_hermes_responses),
+            )
+            .route("/hermes/v1/models", get(handlers::handle_hermes_models))
             .route("/status", get(handlers::get_status))
             // Claude API (支持带前缀和不带前缀两种格式)
             .route("/v1/messages", post(handlers::handle_messages))

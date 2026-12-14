@@ -32,6 +32,13 @@ pub enum ProxyError {
     #[error("无可用的Provider")]
     NoAvailableProvider,
 
+    /// Routing evidence only: this attempt never reached the upstream.
+    #[error("模型暂时已熔断: {0}")]
+    ModelCircuitOpen(String),
+
+    #[error("模型响应较慢，暂时使用备用模型: {0}")]
+    ModelLatencyDeferred(String),
+
     #[error("所有供应商已熔断，无可用渠道")]
     AllProvidersCircuitOpen,
 
@@ -129,6 +136,9 @@ impl IntoResponse for ProxyError {
                     }
                     ProxyError::ForwardFailed(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
                     ProxyError::NoAvailableProvider => {
+                        (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+                    }
+                    ProxyError::ModelCircuitOpen(_) | ProxyError::ModelLatencyDeferred(_) => {
                         (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
                     }
                     ProxyError::AllProvidersCircuitOpen => {

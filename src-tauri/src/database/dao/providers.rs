@@ -105,6 +105,14 @@ impl Database {
             providers.insert(id, provider);
         }
 
+        // Resolve owned workspace projections only after releasing the SQLite
+        // mutex: the resolver reads the shared revision document in settings.
+        drop(stmt);
+        drop(conn);
+        for provider in providers.values_mut() {
+            *provider =
+                crate::services::workspace::resolve_provider(self, app_type, provider.clone())?;
+        }
         Ok(providers)
     }
 
@@ -170,14 +178,43 @@ impl Database {
             },
         );
 
+        drop(conn);
         match result {
-            Ok(provider) => Ok(Some(provider)),
+            Ok(provider) => Ok(Some(crate::services::workspace::resolve_provider(
+                self, app_type, provider,
+            )?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
     }
 
+    /// Check the persisted marker without resolving shared credentials.
+    pub(crate) fn provider_is_workspace_owned(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id=?1 AND app_type=?2",
+                params![provider_id, app_type],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        raw.map(|value| {
+            serde_json::from_str::<serde_json::Value>(&value)
+                .map(|settings| settings.get("ccSwitchWorkspace").is_some())
+                .map_err(|e| AppError::Database(format!("Invalid provider settings: {e}")))
+        })
+        .transpose()
+        .map(|owned| owned.unwrap_or(false))
+    }
+
     pub fn save_provider(&self, app_type: &str, provider: &Provider) -> Result<(), AppError> {
+        let stored = crate::services::workspace::projection_for_storage(provider);
+        let provider = &stored;
         let mut conn = lock_conn!(self.conn);
         let tx = conn
             .transaction()
@@ -186,17 +223,33 @@ impl Database {
         let mut meta_clone = provider.meta.clone().unwrap_or_default();
         let endpoints = std::mem::take(&mut meta_clone.custom_endpoints);
 
-        let existing: Option<(bool, bool)> = tx
+        let existing: Option<(bool, bool, String)> = tx
             .query_row(
-                "SELECT is_current, in_failover_queue FROM providers WHERE id = ?1 AND app_type = ?2",
+                "SELECT is_current, in_failover_queue, settings_config FROM providers WHERE id = ?1 AND app_type = ?2",
                 params![provider.id, app_type],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .ok();
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // The stored row is authoritative: removing a marker in a request must
+        // never turn a shared projection into an ordinary editable provider.
+        if let Some((_, _, raw)) = &existing {
+            let settings: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| AppError::Database(format!("Invalid provider settings: {e}")))?;
+            if settings.get("ccSwitchWorkspace").is_some()
+                && !crate::services::workspace::is_workspace_provider(provider)
+            {
+                return Err(AppError::Conflict(
+                    "共享供应商不能移除工作台连接引用".into(),
+                ));
+            }
+        }
 
         let is_update = existing.is_some();
-        let (is_current, in_failover_queue) =
-            existing.unwrap_or((false, provider.in_failover_queue));
+        let (is_current, in_failover_queue) = existing
+            .map(|(current, queued, _)| (current, queued))
+            .unwrap_or((false, provider.in_failover_queue));
 
         if is_update {
             tx.execute(
@@ -414,13 +467,30 @@ impl Database {
         provider_id: &str,
         settings_config: &serde_json::Value,
     ) -> Result<(), AppError> {
+        // Every settings-only write must retain workspace ownership. Reading
+        // the raw row under this lock avoids resolver recursion and secret copies.
         let conn = lock_conn!(self.conn);
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id=?1 AND app_type=?2",
+                params![provider_id, app_type],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let existing = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let settings_config =
+            if let Some(reference) = existing.as_ref().and_then(|v| v.get("ccSwitchWorkspace")) {
+                serde_json::json!({"ccSwitchWorkspace":reference})
+            } else {
+                settings_config.clone()
+            };
         conn.execute(
             "UPDATE providers SET settings_config = ?1 WHERE id = ?2 AND app_type = ?3",
             params![
-                serde_json::to_string(settings_config).map_err(|e| AppError::Database(format!(
-                    "Failed to serialize settings_config: {e}"
-                )))?,
+                serde_json::to_string(&settings_config).map_err(|e| AppError::Database(
+                    format!("Failed to serialize settings_config: {e}")
+                ))?,
                 provider_id,
                 app_type
             ],

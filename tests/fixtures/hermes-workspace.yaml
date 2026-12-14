@@ -1,0 +1,21 @@
+model:
+  default: primary
+  provider: custom:cc-switch
+  base_url: http://127.0.0.1:15721/hermes/v1
+  api_mode: codex_responses
+providers:
+  cc-switch:
+    name: cc-switch
+    api: http://127.0.0.1:15721/hermes/v1
+    api_key: local-test-token
+    transport: codex_responses
+    default_model: primary
+    discover_models: false
+custom_providers:
+  - name: cc-switch
+    base_url: http://127.0.0.1:15721/hermes/v1
+    api_key: local-test-token
+    api_mode: codex_responses
+    model: primary
+    discover_models: false
+fallback_providers: []

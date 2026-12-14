@@ -224,17 +224,8 @@
   "settings": {
     "title": "设置",
     "tabGeneral": "通用",
-    "tabAuth": "认证",
     "tabAdvanced": "高级",
     "tabProxy": "路由",
-    "authCenter": {
-      "title": "OAuth 认证中心",
-      "description": "在 Claude Code 中使用您的其他订阅，请注意合规风险。",
-      "beta": "Beta",
-      "copilotDescription": "管理 GitHub Copilot 账号",
-      "codexOauthDescription": "管理 ChatGPT 账号",
-      "xaiOauthDescription": "管理 xAI / Grok 账号"
-    },
     "advanced": {
       "configDir": {
         "title": "配置文件目录",
@@ -656,6 +647,7 @@
     "loginRequired": "请先登录 xAI 账号"
   },
   "managedAuth": {
+    "accountManagementTitle": "{{provider}} 账号管理",
     "accountRemoved": "账号已移除",
     "selectedAccountNeedsReauth": "已绑定账号不存在或需要重新登录",
     "selectedAccountUnavailable": "已绑定账号不存在或需要重新登录，请重新选择账号"
@@ -797,6 +789,8 @@
     "parseError": "深链接解析失败",
     "importSuccess": "导入成功",
     "importSuccessDescription": "供应商 \"{{name}}\" 已成功导入",
+    "workspaceImportFailed": "供应商已导入，工作台连接创建失败",
+    "workspaceImportHint": "请核对服务地址，再到工作台手动新建连接。",
     "importError": "导入失败",
     "configSource": "配置来源",
     "configEmbedded": "内嵌配置",

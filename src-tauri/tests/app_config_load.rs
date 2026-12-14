@@ -105,3 +105,34 @@ fn load_valid_v2_config_succeeds() {
         .is_some());
     assert!(loaded.get_manager(&cc_switch_lib::AppType::Codex).is_some());
 }
+
+#[test]
+fn window_preferences_update_only_the_requested_field_in_device_settings() {
+    let _guard = test_mutex().lock().expect("acquire test mutex");
+    reset_test_fs();
+    let settings = cc_switch_lib::AppSettings {
+        current_provider_codex: Some("selected-via-tray".into()),
+        minimize_to_tray_on_close: true,
+        silent_startup: false,
+        ..Default::default()
+    };
+    cc_switch_lib::update_settings(settings).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (field, enabled) in [("silentStartup", true), ("minimizeToTrayOnClose", false)] {
+        let field = serde_json::from_value(serde_json::json!(field)).unwrap();
+        runtime
+            .block_on(cc_switch_lib::set_window_preference(field, enabled))
+            .unwrap();
+    }
+    let path = ensure_test_home().join(".cc-switch/settings.json");
+    let saved: cc_switch_lib::AppSettings =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved.current_provider_codex.as_deref(),
+        Some("selected-via-tray")
+    );
+    assert!(saved.silent_startup);
+    assert!(!saved.minimize_to_tray_on_close);
+}

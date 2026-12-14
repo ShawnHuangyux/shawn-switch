@@ -26,6 +26,7 @@ pub struct ProviderRouter {
     db: Arc<Database>,
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
+    pub(crate) model_latency: Arc<super::model_latency::ModelLatencyRegistry>,
 }
 
 impl ProviderRouter {
@@ -34,6 +35,7 @@ impl ProviderRouter {
         Self {
             db,
             circuit_breakers: Arc::new(RwLock::new(HashMap::new())),
+            model_latency: Arc::new(super::model_latency::ModelLatencyRegistry::new()),
         }
     }
 
@@ -65,13 +67,16 @@ impl ProviderRouter {
             .flatten();
 
         // 检查该应用的自动故障转移开关是否开启（从 proxy_config 表读取）
-        let auto_failover_enabled = match self.db.get_proxy_config_for_app(app_type).await {
-            Ok(config) => config.auto_failover_enabled,
-            Err(e) => {
-                log::error!("[{app_type}] 读取 proxy_config 失败: {e}，默认禁用故障转移");
-                false
-            }
-        };
+        let auto_failover_enabled = !current_provider
+            .as_ref()
+            .is_some_and(crate::services::workspace::is_workspace_provider)
+            && match self.db.get_proxy_config_for_app(app_type).await {
+                Ok(config) => config.auto_failover_enabled,
+                Err(e) => {
+                    log::error!("[{app_type}] 读取 proxy_config 失败: {e}，默认禁用故障转移");
+                    false
+                }
+            };
 
         if auto_failover_enabled
             && current_provider
@@ -444,10 +449,44 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn workspace_projection_wins_over_stale_advanced_page_pointer() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let advanced = Provider::with_id(
+            "advanced-old".to_string(),
+            "Advanced page provider".to_string(),
+            json!({}),
+            None,
+        );
+        let workspace = Provider::with_id(
+            "workspace-live".to_string(),
+            "Workspace connection".to_string(),
+            json!({"ccSwitchWorkspace":{"connectionId":"connection-1","revision":1,"modelId":"new-model"}}),
+            None,
+        );
+        db.save_provider("claude", &advanced).unwrap();
+        db.save_provider("claude", &workspace).unwrap();
+        db.set_setting(
+            "business_workspace_v1",
+            &json!({"connections":[{"id":"connection-1","name":"fixture","base_url":"https://example.invalid","api_key":"fixture","protocol":"messages","revision":1,"history":[]}]}).to_string(),
+        )
+        .unwrap();
+        // Simulate the advanced page's legacy local pointer remaining stale.
+        crate::settings::set_current_provider(&AppType::Claude, Some(&advanced.id)).unwrap();
+        db.set_current_provider("claude", &workspace.id).unwrap();
+
+        let providers = ProviderRouter::new(db)
+            .select_providers("claude")
+            .await
+            .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, workspace.id);
+    }
+    #[tokio::test]
+    #[serial]
     async fn test_failover_enabled_uses_queue_only_even_if_current_not_in_queue() {
         let _home = TempHome::new();
         let db = Arc::new(Database::memory().unwrap());
-
         let provider_a =
             Provider::with_id("a".to_string(), "Provider A".to_string(), json!({}), None);
         let mut provider_b =

@@ -14,7 +14,6 @@ use tokio::sync::RwLock;
 pub struct ModelBreakerRegistry {
     db: Arc<Database>,
     breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
-    known_primary_models: Arc<RwLock<HashMap<String, String>>>,
     config: CircuitBreakerConfig,
 }
 
@@ -42,7 +41,6 @@ impl ModelBreakerRegistry {
         Self {
             db,
             breakers,
-            known_primary_models: Arc::new(RwLock::new(HashMap::new())),
             config: CircuitBreakerConfig::default(),
         }
     }
@@ -52,32 +50,12 @@ impl ModelBreakerRegistry {
         Self {
             db,
             breakers: Arc::new(RwLock::new(HashMap::new())),
-            known_primary_models: Arc::new(RwLock::new(HashMap::new())),
             config,
         }
     }
 
     fn key(provider_id: &str, app_type: &str, model_id: &str) -> String {
         format!("{app_type}\0{provider_id}\0{model_id}")
-    }
-
-    fn primary_key(provider_id: &str, app_type: &str) -> String {
-        format!("{app_type}\0{provider_id}")
-    }
-
-    pub async fn remember_primary_model(&self, provider_id: &str, app_type: &str, model_id: &str) {
-        self.known_primary_models.write().await.insert(
-            Self::primary_key(provider_id, app_type),
-            model_id.to_string(),
-        );
-    }
-
-    pub async fn known_primary_model(&self, provider_id: &str, app_type: &str) -> Option<String> {
-        self.known_primary_models
-            .read()
-            .await
-            .get(&Self::primary_key(provider_id, app_type))
-            .cloned()
     }
 
     async fn breaker(
@@ -224,7 +202,11 @@ impl ModelBreakerRegistry {
 
 /// 该 Provider 是否允许模型级 fallback。
 pub fn provider_supports_model_fallback(app_type: &AppType, provider: &Provider) -> bool {
-    if !app_type.supports_local_proxy() {
+    // Desktop uses this gateway without CLI live takeover. Keep its request
+    // capability separate from supports_local_proxy's takeover capability.
+    if !app_type.supports_local_proxy()
+        && !matches!(app_type, AppType::ClaudeDesktop | AppType::Hermes)
+    {
         return false;
     }
     if matches!(app_type, AppType::Gemini) {
@@ -244,8 +226,8 @@ pub fn provider_supports_model_fallback(app_type: &AppType, provider: &Provider)
     !crate::proxy::providers::is_codex_official_provider(provider)
 }
 
-/// 只在有正面证据时把错误升级为模型作用域；未识别一律 false。
-pub fn is_model_scoped_error(error: &ProxyError) -> bool {
+/// Allowlisted structured evidence, safe to summarize as a typed rejection.
+pub(crate) fn has_structured_model_error(error: &ProxyError) -> bool {
     let ProxyError::UpstreamError { status, body } = error else {
         return false;
     };
@@ -296,12 +278,24 @@ pub fn is_model_scoped_error(error: &ProxyError) -> bool {
     ]
     .into_iter()
     .any(|path| scalar(path).as_deref() == Some("model"));
-    if *status == 429 && model_scope {
+    *status == 429 && model_scope
+}
+
+/// Preserve free-text compatibility for routing decisions. Workspace diagnostics
+/// use only the structured classifier above.
+pub fn is_model_scoped_error(error: &ProxyError) -> bool {
+    if has_structured_model_error(error) {
         return true;
     }
-
+    let ProxyError::UpstreamError {
+        status: 400 | 404 | 429,
+        body: Some(body),
+    } = error
+    else {
+        return false;
+    };
     let text = body.to_ascii_lowercase();
-    let explicit_model_phrase = [
+    [
         "model not found",
         "unknown model",
         "no such model",
@@ -310,8 +304,7 @@ pub fn is_model_scoped_error(error: &ProxyError) -> bool {
         "不支持的模型",
     ]
     .iter()
-    .any(|phrase| text.contains(phrase));
-    matches!(*status, 400 | 404 | 429) && explicit_model_phrase
+    .any(|phrase| text.contains(phrase))
 }
 
 /// 一次失败影响的范围。
@@ -368,6 +361,19 @@ impl Default for RouteAttemptLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStop {
+    Exhausted,
+    Budget,
+    AttemptCap,
+    ScanLimit,
+    DepthLimit,
+    AllDeferred,
+    RequestStopped,
+    Unknown,
+}
+
 #[derive(Debug)]
 enum PlannerState {
     /// 待发出当前 (档位, Provider) 组合。
@@ -377,7 +383,7 @@ enum PlannerState {
     AdvanceProvider,
     /// 当前档位的 Provider 扫描已结束，尝试下探一档。
     DescendTier,
-    Stopped,
+    Stopped(RouteStop),
 }
 
 /// 模型主序（广度优先）的懒展开状态机。
@@ -413,6 +419,8 @@ pub struct RouteAttemptPlanner<'a> {
     /// 当前档位是否见过模型级失败。纯 Provider 故障不该触发降级——
     /// 换个更差的模型救不了挂掉的上游，只会放大重复计费。
     tier_saw_model_failure: bool,
+    scan_truncated: bool,
+    discarded_any: bool,
     state: PlannerState,
     last_attempt: Option<RouteAttempt>,
 }
@@ -438,6 +446,8 @@ impl<'a> RouteAttemptPlanner<'a> {
             sweep_count: 0,
             total_attempts: 0,
             tier_saw_model_failure: false,
+            scan_truncated: false,
+            discarded_any: false,
             state: PlannerState::Pending,
             last_attempt: None,
         }
@@ -449,20 +459,22 @@ impl<'a> RouteAttemptPlanner<'a> {
             .is_some_and(|budget| self.started_at.elapsed() >= budget)
     }
 
+    pub fn remaining_budget(&self) -> Option<std::time::Duration> {
+        self.limits
+            .total_budget
+            .map(|budget| budget.saturating_sub(self.started_at.elapsed()))
+    }
+
     /// 取下一个目标。调用方必须在失败后先调用 `record_failure`；成功后应结束计划。
     pub fn next_attempt(&mut self) -> Option<RouteAttempt> {
         loop {
             match &mut self.state {
                 PlannerState::Pending => {
-                    if self.total_attempts >= self.limits.max_total_attempts
-                        || self.budget_exhausted()
-                    {
-                        self.state = PlannerState::Stopped;
+                    if self.budget_exhausted() {
+                        self.state = PlannerState::Stopped(RouteStop::Budget);
                         return None;
                     }
-                    if self.provider_index >= self.providers.len()
-                        || self.sweep_count >= self.limits.max_provider_sweep_width
-                    {
+                    if self.provider_index >= self.providers.len() {
                         self.state = PlannerState::DescendTier;
                         continue;
                     }
@@ -476,6 +488,15 @@ impl<'a> RouteAttemptPlanner<'a> {
                     {
                         self.provider_index = self.provider_index.saturating_add(1);
                         continue;
+                    }
+                    if self.sweep_count >= self.limits.max_provider_sweep_width {
+                        self.scan_truncated = true;
+                        self.state = PlannerState::DescendTier;
+                        continue;
+                    }
+                    if self.total_attempts >= self.limits.max_total_attempts {
+                        self.state = PlannerState::Stopped(RouteStop::AttemptCap);
+                        return None;
                     }
                     let attempt = RouteAttempt {
                         provider_index: self.provider_index,
@@ -511,7 +532,7 @@ impl<'a> RouteAttemptPlanner<'a> {
                         || !self.ladder_resolved
                         || self.tier >= self.ladder.len()
                     {
-                        self.state = PlannerState::Stopped;
+                        self.state = PlannerState::Stopped(self.exhaustion_reason());
                         return None;
                     }
                     self.tier += 1;
@@ -520,14 +541,40 @@ impl<'a> RouteAttemptPlanner<'a> {
                     self.tier_saw_model_failure = false;
                     self.state = PlannerState::Pending;
                 }
-                PlannerState::WaitingForResult | PlannerState::Stopped => return None,
+                PlannerState::WaitingForResult | PlannerState::Stopped(_) => return None,
             }
+        }
+    }
+
+    /// Only a terminal planner has a stop reason. A pending result also makes
+    /// next_attempt return None, but does not mean the search has finished.
+    pub fn stop_reason(&self) -> Option<RouteStop> {
+        match self.state {
+            PlannerState::Stopped(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn exhaustion_reason(&self) -> RouteStop {
+        if self.scan_truncated {
+            RouteStop::ScanLimit
+        } else if self.tier_saw_model_failure
+            && self.tier >= self.limits.max_ladder_depth
+            && self.tier < self.ladder.len()
+        {
+            RouteStop::DepthLimit
+        } else if self.discarded_any && self.total_attempts == 0 {
+            RouteStop::AllDeferred
+        } else {
+            RouteStop::Exhausted
         }
     }
 
     /// 解析出当前阶梯的那个 primary 出站模型。
     pub fn ladder_primary(&self) -> Option<&str> {
-        self.ladder_primary.as_deref()
+        self.ladder_primary
+            .as_deref()
+            .filter(|_| self.limits.max_ladder_depth > 0)
     }
 
     /// 本次规划的目标未真正发出（如熔断器拒绝）：回滚计数并跳到同档的下一个 Provider。
@@ -541,14 +588,23 @@ impl<'a> RouteAttemptPlanner<'a> {
         if self.last_attempt.take().is_none() {
             return;
         }
+        self.discarded_any = true;
         self.sweep_count = self.sweep_count.saturating_sub(1);
         self.total_attempts = self.total_attempts.saturating_sub(1);
         self.state = PlannerState::AdvanceProvider;
     }
 
-    /// 当前模型候选被其模型熔断器拒绝：同样只是跳过这个格子。
-    pub fn discard_current_model_attempt(&mut self) {
-        self.discard_current_attempt();
+    /// 熔断拒绝是已知的模型不可用证据，允许扫描后继续下探；
+    /// 尚未发出上游请求，不消耗预算，也不重复增加健康度失败计数。
+    pub fn discard_current_model_attempt(&mut self, resolved_outbound_model: Option<&str>) {
+        if !matches!(self.state, PlannerState::WaitingForResult) || self.last_attempt.is_none() {
+            return;
+        }
+        self.record_failure(FailureScope::Model, resolved_outbound_model);
+        self.last_attempt = None;
+        self.discarded_any = true;
+        self.sweep_count = self.sweep_count.saturating_sub(1);
+        self.total_attempts = self.total_attempts.saturating_sub(1);
     }
 
     /// 回喂上一次尝试的失败结果。
@@ -562,14 +618,14 @@ impl<'a> RouteAttemptPlanner<'a> {
 
         match scope {
             FailureScope::Request | FailureScope::ClientAbort => {
-                self.state = PlannerState::Stopped;
+                self.state = PlannerState::Stopped(RouteStop::RequestStopped);
             }
             FailureScope::Provider => {
                 self.state = PlannerState::AdvanceProvider;
             }
             FailureScope::Model => {
                 if self.last_attempt.is_none() {
-                    self.state = PlannerState::Stopped;
+                    self.state = PlannerState::Stopped(RouteStop::Unknown);
                     return;
                 }
                 self.tier_saw_model_failure = true;
@@ -591,7 +647,7 @@ impl<'a> RouteAttemptPlanner<'a> {
     /// 从 app 级全局阶梯按最终出站模型解析降级候选。
     fn ladder_for(&self, resolved_outbound_model: Option<&str>) -> Option<Vec<String>> {
         let model = resolved_outbound_model?.trim();
-        if model.is_empty() || self.limits.max_ladder_depth == 0 {
+        if model.is_empty() {
             return None;
         }
         if !self.ladder_source.is_effective() || self.ladder_source.validate().is_err() {
@@ -601,7 +657,6 @@ impl<'a> RouteAttemptPlanner<'a> {
         let models = chain
             .fallback_models
             .iter()
-            .take(self.limits.max_ladder_depth)
             .map(|candidate| candidate.trim().to_string())
             .collect::<Vec<_>>();
         (!models.is_empty()).then_some(models)
@@ -675,6 +730,111 @@ mod tests {
             planner.record_failure(FailureScope::Model, Some(&resolved));
         }
         steps
+    }
+
+    #[test]
+    fn terminal_causes_distinguish_exhaustion_from_truncated_search() {
+        use super::RouteStop::*;
+        let providers = [provider("p1", true), provider("p2", true)];
+        let chain = ladder("m1", &["m2", "m3"]);
+        for (configured_limits, reason, issued) in [
+            (limits(), Exhausted, 6),
+            (
+                RouteAttemptLimits {
+                    max_total_attempts: 6,
+                    ..limits()
+                },
+                Exhausted,
+                6,
+            ),
+            (
+                RouteAttemptLimits {
+                    max_total_attempts: 1,
+                    ..limits()
+                },
+                AttemptCap,
+                1,
+            ),
+            (
+                RouteAttemptLimits {
+                    max_provider_sweep_width: 1,
+                    ..limits()
+                },
+                ScanLimit,
+                3,
+            ),
+            (
+                RouteAttemptLimits {
+                    max_ladder_depth: 1,
+                    ..limits()
+                },
+                DepthLimit,
+                4,
+            ),
+            (
+                RouteAttemptLimits {
+                    max_ladder_depth: 0,
+                    ..limits()
+                },
+                DepthLimit,
+                2,
+            ),
+            (
+                RouteAttemptLimits {
+                    total_budget: Some(std::time::Duration::ZERO),
+                    ..limits()
+                },
+                Budget,
+                0,
+            ),
+        ] {
+            let mut planner =
+                RouteAttemptPlanner::new(&providers, &AppType::Claude, &chain, configured_limits);
+            assert_eq!(planner.stop_reason(), None);
+            assert_eq!(trace(&mut planner).len(), issued);
+            assert_eq!(planner.stop_reason(), Some(reason));
+            assert!(planner.next_attempt().is_none());
+            assert_eq!(planner.stop_reason(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn all_deferred_requires_discarded_attempts_and_no_sent_attempts() {
+        use super::RouteStop::*;
+        let chain = ladder("m1", &["m2"]);
+        let providers = [provider("p1", true)];
+        for (failure, expected) in [
+            (None, AllDeferred),
+            (Some(FailureScope::Request), RequestStopped),
+            (Some(FailureScope::Provider), Exhausted),
+        ] {
+            let mut planner =
+                RouteAttemptPlanner::new(&providers, &AppType::Claude, &chain, limits());
+            planner.next_attempt().unwrap();
+            assert!(planner.next_attempt().is_none());
+            assert_eq!(planner.stop_reason(), None);
+            planner.discard_current_model_attempt(Some("m1"));
+            planner.next_attempt().unwrap();
+            if let Some(scope) = failure {
+                planner.record_failure(scope, Some("m2"));
+            } else {
+                planner.discard_current_attempt();
+            }
+            assert!(planner.next_attempt().is_none());
+            assert_eq!(planner.stop_reason(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn hermes_gateway_supports_opted_in_model_fallback() {
+        assert!(provider_supports_model_fallback(
+            &AppType::Hermes,
+            &provider("hermes", true)
+        ));
+        assert!(!provider_supports_model_fallback(
+            &AppType::Hermes,
+            &provider("hermes", false)
+        ));
     }
 
     #[test]
@@ -1001,6 +1161,23 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_model_rejection_requires_structured_upstream_evidence() {
+        use crate::proxy::ProxyError;
+        for (status, body, expected) in [
+            (400, r#"{"error":{"code":"invalid_model"}}"#, true),
+            (429, r#"{"rate_limit":{"scope":"model"}}"#, true),
+            (404, r#"{"error":{"message":"model not found"}}"#, false),
+            (403, r#"{"error":{"param":"model"}}"#, false),
+        ] {
+            let error = ProxyError::UpstreamError {
+                status,
+                body: Some(body.to_owned()),
+            };
+            assert_eq!(super::has_structured_model_error(&error), expected);
+        }
+    }
+
+    #[test]
     fn classifier_requires_positive_model_evidence() {
         for code in [
             "model_not_found",
@@ -1220,7 +1397,7 @@ mod tests {
             ),
             (0, Some("m2"))
         );
-        planner.discard_current_model_attempt();
+        planner.discard_current_model_attempt(Some("m2"));
         let second = planner.next_attempt().unwrap();
         assert_eq!(
             (second.provider_index, second.model_override.as_deref()),
@@ -1228,8 +1405,39 @@ mod tests {
         );
     }
 
-    /// 重启后熔断状态必须能从持久化的健康度重建——否则广度优先会把
-    /// "重新撞一遍已知打死的模型"乘以供应商数量。
+    /// 模型熔断跳过也能解析主链，且只对真正发出的尝试计费预算。
+    #[test]
+    fn open_model_tiers_allow_descent_without_consuming_attempt_budget() {
+        let providers = vec![provider("p1", true)];
+        let policy = ladder("m1", &["m2", "m3"]);
+        let mut planner = RouteAttemptPlanner::new(
+            &providers,
+            &AppType::Claude,
+            &policy,
+            RouteAttemptLimits {
+                max_total_attempts: 1,
+                ..limits()
+            },
+        );
+        assert_eq!(planner.next_attempt().unwrap().model_override, None);
+        planner.discard_current_model_attempt(Some("m1"));
+        assert_eq!(
+            planner.next_attempt().unwrap().model_override.as_deref(),
+            Some("m2")
+        );
+        planner.discard_current_model_attempt(Some("m2"));
+        // Duplicate feedback must not decrement budgets or move the planner twice.
+        planner.discard_current_model_attempt(Some("m2"));
+        assert_eq!(
+            planner.next_attempt().unwrap().model_override.as_deref(),
+            Some("m3")
+        );
+        assert_eq!(planner.ladder_primary(), Some("m1"));
+        planner.record_failure(FailureScope::Model, Some("m3"));
+        assert!(planner.next_attempt().is_none());
+    }
+
+    /// 重启后熔断状态必须能从持久化的健康度重建。
     #[tokio::test]
     async fn breakers_rehydrate_open_state_from_persisted_health() {
         let db = Arc::new(Database::memory().expect("memory database"));

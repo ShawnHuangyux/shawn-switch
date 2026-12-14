@@ -352,6 +352,339 @@ async fn single_provider_descends_the_ladder_in_place() {
     );
 }
 
+/// A circuit-open tier must be skipped without stopping the remaining ladder.
+#[tokio::test]
+async fn repeated_requests_skip_open_models_and_still_reach_the_last_backup() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_mock("p1", captured.clone(), |model| match model {
+        "m1" | "m2" => model_error(),
+        "m3" => success(model),
+        other => panic!("unexpected model: {other}"),
+    })
+    .await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider("claude", &provider("p1", 1, &upstream.base_url, "m1"))
+        .unwrap();
+    db.set_current_provider("claude", "p1").unwrap();
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db.clone(), "claude", &[("m1", &["m2", "m3"])], 2, false)
+            .await;
+    for request in 1..=6 {
+        captured.lock().await.clear();
+        let response = send_request(port).await;
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "request {request}: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["model"], "m3");
+        let models: Vec<String> = captured
+            .lock()
+            .await
+            .iter()
+            .map(|a| a.model.clone())
+            .collect();
+        assert_eq!(
+            models,
+            if request <= 4 {
+                vec!["m1", "m2", "m3"]
+            } else {
+                vec!["m3"]
+            }
+        );
+    }
+    assert_eq!(
+        db.get_model_route_health("p1", "claude", "m1")
+            .await
+            .unwrap()
+            .consecutive_failures,
+        4
+    );
+    assert_eq!(
+        db.get_model_route_health("p1", "claude", "m2")
+            .await
+            .unwrap()
+            .consecutive_failures,
+        4
+    );
+    assert_eq!(
+        db.get_current_provider("claude").unwrap().as_deref(),
+        Some("p1")
+    );
+    proxy.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_persisted_open_primary_is_skipped_on_the_first_request() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_mock("p1", captured.clone(), success).await;
+    let db = Arc::new(Database::memory().expect("memory database"));
+    db.save_provider("claude", &provider("p1", 1, &upstream.base_url, "m1"))
+        .unwrap();
+    db.set_current_provider("claude", "p1").unwrap();
+    for _ in 0..4 {
+        db.update_model_route_health_with_threshold(
+            "p1",
+            "claude",
+            "m1",
+            false,
+            Some("model unavailable".into()),
+            4,
+        )
+        .await
+        .unwrap();
+    }
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db.clone(), "claude", &[("m1", &["m2"])], 1, false).await;
+    let response = send_request(port).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *captured.lock().await,
+        vec![CapturedAttempt {
+            provider: "p1".into(),
+            model: "m2".into()
+        }]
+    );
+    assert_eq!(
+        db.get_model_route_health("p1", "claude", "m1")
+            .await
+            .unwrap()
+            .consecutive_failures,
+        4
+    );
+    proxy.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn latency_timeout_skips_primary_on_later_requests_without_marking_it_unavailable() {
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = captured.clone();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                let model = body["model"].as_str().unwrap();
+                observed.lock().await.push(model.to_string());
+                if model == "m1" {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Json(success(model).1)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let _upstream = MockUpstream {
+        base_url: base_url.clone(),
+        handle: tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }),
+    };
+    let db = Arc::new(Database::memory().unwrap());
+    db.save_provider("claude", &provider("p1", 1, &base_url, "m1"))
+        .unwrap();
+    db.set_current_provider("claude", "p1").unwrap();
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db.clone(), "claude", &[("m1", &["m2"])], 1, false).await;
+    let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+    config.non_streaming_timeout = 1;
+    config.timeout_triggers_model_fallback = true;
+    db.update_proxy_config_for_app(config.clone())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let response = send_request(port).await;
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["model"], "m2");
+    }
+    assert_eq!(*captured.lock().await, vec!["m1", "m2", "m2", "m2"]);
+    assert_eq!(
+        db.get_model_route_health("p1", "claude", "m1")
+            .await
+            .unwrap()
+            .consecutive_failures,
+        0,
+        "latency must not mark a model unavailable"
+    );
+    config.model_fallback_ladder.enabled = false;
+    db.update_proxy_config_for_app(config).await.unwrap();
+    let response = send_request(port).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap()["model"],
+        "m1",
+        "disabled fallback must bypass latency suppression"
+    );
+    proxy.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn latency_slow_successful_primary_is_temporarily_bypassed() {
+    use futures::StreamExt;
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = captured.clone();
+    let router = Router::new().route("/v1/messages", post(move |Json(body): Json<Value>| {
+        let observed = observed.clone();
+        async move {
+            let model = body["model"].as_str().unwrap().to_string();
+            observed.lock().await.push(model.clone());
+            let heartbeat = futures::stream::once(async { Ok::<_, std::io::Error>(bytes::Bytes::from_static(b": heartbeat\n\n")) });
+            let output = futures::stream::once(async move {
+                // A valid answer below the internal hard limit, above its soft limit.
+                if model == "m1" { tokio::time::sleep(std::time::Duration::from_secs(9)).await; }
+                let start = json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":1,"output_tokens":1}}});
+                let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":model}});
+                Ok::<_, std::io::Error>(bytes::Bytes::from(format!("event: message_start\ndata: {start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n")))
+            });
+            Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from_stream(heartbeat.chain(output))).unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let _upstream = MockUpstream {
+        base_url: base_url.clone(),
+        handle: tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }),
+    };
+    let db = Arc::new(Database::memory().unwrap());
+    db.save_provider("claude", &provider("p1", 1, &base_url, "m1"))
+        .unwrap();
+    db.set_current_provider("claude", "p1").unwrap();
+    let (proxy, port) =
+        start_proxy_for_app_with_options(db.clone(), "claude", &[("m1", &["m2"])], 1, false).await;
+    let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+    config.streaming_first_byte_timeout = 60;
+    config.timeout_triggers_model_fallback = true;
+    db.update_proxy_config_for_app(config).await.unwrap();
+    for model in ["m1", "m1", "m2"] {
+        let response = send_streaming_request(port).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains(&format!("\"text\":\"{model}\"")));
+    }
+    assert_eq!(*captured.lock().await, vec!["m1", "m1", "m2"]);
+    assert_eq!(
+        db.get_model_route_health("p1", "claude", "m1")
+            .await
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    proxy.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn non_streaming_timeouts_can_descend_without_provider_failover() {
+    use axum::body::Body;
+    use bytes::Bytes as ResponseBytes;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    for delay_body in [false, true] {
+        for timeout_fallback in [true, false] {
+            let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+            let observed = captured.clone();
+            let app = Router::new().route(
+                "/v1/messages",
+                post(move |Json(body): Json<Value>| {
+                    let observed = observed.clone();
+                    async move {
+                        let model = body["model"].as_str().unwrap();
+                        observed.lock().await.push(model.to_string());
+                        let response = serde_json::to_vec(&success(model).1).unwrap();
+                        if model == "m1" && delay_body {
+                            let first = ResponseBytes::copy_from_slice(&response[..1]);
+                            let rest = ResponseBytes::copy_from_slice(&response[1..]);
+                            let stream =
+                                futures::stream::once(
+                                    async move { Ok::<_, std::io::Error>(first) },
+                                )
+                                .chain(futures::stream::once(
+                                    async move {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        Ok::<_, std::io::Error>(rest)
+                                    },
+                                ));
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Body::from_stream(stream))
+                                .unwrap()
+                        } else {
+                            if model == "m1" {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Body::from(response))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let _upstream = MockUpstream {
+                base_url: base_url.clone(),
+                handle: tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                }),
+            };
+            let db = Arc::new(Database::memory().unwrap());
+            db.save_provider("claude", &provider("p1", 1, &base_url, "m1"))
+                .unwrap();
+            db.set_current_provider("claude", "p1").unwrap();
+            let (proxy, port) = start_proxy_for_app_with_options(
+                db.clone(),
+                "claude",
+                &[("m1", &["m2"])],
+                1,
+                false,
+            )
+            .await;
+            let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+            config.non_streaming_timeout = 1;
+            config.timeout_triggers_model_fallback = timeout_fallback;
+            db.update_proxy_config_for_app(config).await.unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(5), send_request(port))
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "delay_body={delay_body}, fallback={timeout_fallback}: {body}"
+            );
+            let result: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                result["model"],
+                if timeout_fallback { "m2" } else { "m1" },
+                "delay_body={delay_body}"
+            );
+            assert_eq!(
+                *captured.lock().await,
+                if timeout_fallback {
+                    vec!["m1", "m2"]
+                } else {
+                    vec!["m1"]
+                }
+            );
+            proxy.stop().await.unwrap();
+        }
+    }
+}
+
 /// 广度优先的核心断言：primary 在 p1 失败后先去 **p2 的 primary**，
 /// 而不是在 p1 内部先降级到更差的模型。
 #[tokio::test]
@@ -589,6 +922,70 @@ async fn codex_fallback_not_in_catalog_is_restored_after_transform() {
         ],
         "the route override must win even when the Codex catalog transform does not recognize it"
     );
+}
+
+#[tokio::test]
+async fn native_codex_200_model_errors_descend_for_json_and_sse() {
+    for streaming in [false, true] {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = captured.clone();
+        let router = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                let model = body["model"].as_str().unwrap();
+                observed.lock().await.push(model.to_string());
+                let response = if model == "m1" {
+                    json!({"id":"resp_failed","object":"response","status":"failed","error":{"code":"model_not_found","message":"model not found"},"output":[]})
+                } else {
+                    json!({"id":"resp_ok","object":"response","status":"completed","model":model,"output":[{"id":"msg_ok","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"BACKUP_OK","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}})
+                };
+                if streaming {
+                    let event = if model == "m1" { "response.failed" } else { "response.completed" };
+                    Response::builder().header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(format!("event: {event}\ndata: {}\n\n", json!({"type":event,"response":response})))).unwrap()
+                } else {
+                    Json(response).into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let _upstream = MockUpstream {
+            base_url: base_url.clone(),
+            handle: tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            }),
+        };
+        let mut provider = Provider::with_id(
+            "codex".into(),
+            "codex".into(),
+            json!({"base_url":base_url,"auth":{"OPENAI_API_KEY":"fixture-only"},"model":"m1"}),
+            None,
+        );
+        provider.meta = Some(ProviderMeta {
+            model_fallback_enabled: Some(true),
+            ..Default::default()
+        });
+        let db = Arc::new(Database::memory().unwrap());
+        db.save_provider("codex", &provider).unwrap();
+        db.set_current_provider("codex", "codex").unwrap();
+        let (proxy, port) =
+            start_proxy_for_app_with_options(db, "codex", &[("m1", &["m2"])], 1, false).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .json(&json!({"model":"m1","input":"test","stream":streaming}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "streaming={streaming}: {body}");
+        assert!(body.contains("BACKUP_OK"), "streaming={streaming}: {body}");
+        assert_eq!(*captured.lock().await, vec!["m1", "m2"]);
+        proxy.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]

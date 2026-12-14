@@ -1209,7 +1209,7 @@ async fn apply_binding(
                 // Restore that generation only after migration ownership checks.
                 state
                     .proxy_service
-                    .set_takeover_for_app(&s.app_id, false)
+                    .release_takeover_for_migration(&s.app_id)
                     .await
                     .map_err(AppError::Message)?;
             }
@@ -1369,6 +1369,13 @@ async fn apply_binding(
                     .await?,
             );
         }
+        if reuse_takeover && !needs_proxy {
+            state
+                .proxy_service
+                .finish_takeover_release(false)
+                .await
+                .map_err(AppError::Message)?;
+        }
         Ok(())
     }
     .await;
@@ -1412,11 +1419,18 @@ async fn apply_binding(
             && !matches!(s.app_id.as_str(), "claude-desktop" | "hermes")
             && db.get_proxy_config_for_app(&s.app_id).await?.enabled
         {
-            state
-                .proxy_service
-                .set_takeover_for_app(&s.app_id, false)
-                .await
-                .map_err(AppError::Message)?;
+            if was_running {
+                state
+                    .proxy_service
+                    .release_takeover_for_migration(&s.app_id)
+                    .await
+            } else {
+                state
+                    .proxy_service
+                    .set_takeover_for_app(&s.app_id, false)
+                    .await
+            }
+            .map_err(AppError::Message)?;
         }
         for snap in &mut owned_after {
             snap.after_fingerprint = read_optional(Path::new(&snap.path))?

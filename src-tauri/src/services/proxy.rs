@@ -1116,6 +1116,23 @@ impl ProxyService {
     /// - 开启：自动启动代理服务，仅接管当前 app 的 Live 配置
     /// - 关闭：仅恢复当前 app 的 Live 配置；若无其它接管，则自动停止代理服务
     pub async fn set_takeover_for_app(&self, app_type: &str, enabled: bool) -> Result<(), String> {
+        self.update_takeover(app_type, enabled, false).await
+    }
+
+    /// Keep the listener available until workspace validation can no longer roll back.
+    pub(crate) async fn release_takeover_for_migration(
+        &self,
+        app_type: &str,
+    ) -> Result<(), String> {
+        self.update_takeover(app_type, false, true).await
+    }
+
+    async fn update_takeover(
+        &self,
+        app_type: &str,
+        enabled: bool,
+        retain_listener: bool,
+    ) -> Result<(), String> {
         let app = AppType::from_str(app_type).map_err(|e| format!("无效的应用类型: {e}"))?;
         Self::ensure_live_proxy_supported(&app)?;
         let app_type_str = app.as_str();
@@ -1323,6 +1340,13 @@ impl ProxyService {
             .map_err(|e| format!("清除 {app_type_str} 模型健康状态失败: {e}"))?;
 
         // 5) 若无其它接管，更新旧标志，并停止代理服务
+        self.finish_takeover_release(retain_listener).await
+    }
+
+    pub(crate) async fn finish_takeover_release(
+        &self,
+        retain_listener: bool,
+    ) -> Result<(), String> {
         // 检查是否还有其它 app 的 enabled = true
         let any_enabled = self
             .db
@@ -1332,6 +1356,10 @@ impl ProxyService {
 
         if !any_enabled {
             let _ = self.db.set_live_takeover_active(false).await;
+
+            if retain_listener {
+                return Ok(());
+            }
 
             // Desktop gateway demand is independent of CLI live takeover.
             // On resolution errors retain the running service rather than break

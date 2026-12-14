@@ -268,12 +268,31 @@ async fn review_migration_final_probe_failure_compensates_real_legacy_takeover()
         .await
         .unwrap();
     });
-    for (app, keep_proxy) in [("claude", false), ("claude", true), ("codex", false)] {
+    for (app, keep_proxy, was_running) in [
+        ("claude", false, true),
+        ("claude", true, true),
+        ("codex", false, true),
+        ("claude", true, false),
+    ] {
         let _home = IsolatedHome::new();
         calls.store(0, Ordering::SeqCst);
         let db = Arc::new(Database::memory().unwrap());
         let state = crate::store::AppState::new(db.clone());
         seed_legacy_takeover(&db, &state, app).await;
+        if !was_running {
+            state.proxy_service.stop().await.unwrap();
+        }
+        // Observe even a transient shutdown that a successful rebind would hide.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE stopped (flag INTEGER);
+             CREATE TEMP TRIGGER record_stop AFTER UPDATE OF proxy_enabled ON proxy_config
+             WHEN OLD.proxy_enabled = 1 AND NEW.proxy_enabled = 0
+             BEGIN INSERT INTO stopped VALUES (1); END;",
+            )
+            .unwrap();
         let before = live_bytes(app);
         let backup = db
             .get_live_backup(app)
@@ -315,7 +334,16 @@ async fn review_migration_final_probe_failure_compensates_real_legacy_takeover()
             Some("legacy")
         );
         assert!(db.get_proxy_config_for_app(app).await.unwrap().enabled);
-        assert!(state.proxy_service.is_running().await);
+        let stops: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM stopped", [], |row| row.get(0))
+            .unwrap();
+        if was_running {
+            assert_eq!(stops, 0, "{app}, keep_proxy={keep_proxy}: {run:?}");
+        }
+        assert_eq!(state.proxy_service.is_running().await, was_running);
         assert_eq!(
             db.get_live_backup(app)
                 .await

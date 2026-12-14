@@ -5648,13 +5648,12 @@ web_search = "disabled"
     fn catalog_fixture_output_command(path: &Path) -> Command {
         #[cfg(windows)]
         let command = {
-            let mut command = Command::new("powershell.exe");
-            command.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-Content -Raw -LiteralPath $env:CC_SWITCH_CATALOG_FIXTURE",
-            ]);
+            use std::os::windows::process::CommandExt;
+            // Avoid charging PowerShell startup to the large-output test's deadline.
+            // Only the fixed command goes through raw_arg, never a path literal.
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/Q", "/V:OFF", "/C"]);
+            command.raw_arg(r#"type "%CC_SWITCH_CATALOG_FIXTURE%""#);
             command.env("CC_SWITCH_CATALOG_FIXTURE", path);
             command
         };
